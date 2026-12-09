@@ -21,6 +21,12 @@ namespace NinjaTrader.NinjaScript.Strategies
         private bool accountEventsSubscribed;
         private readonly object syncLock = new object();
         private bool isSyncing;
+        private bool syncPending;
+
+        // 记录最近一次被账户确认的 bracket 价格。
+        // 数量同步或某一条保护腿需要补建时，优先沿用这些价格，避免覆盖用户手动调整。
+        private double? rememberedStopPrice;
+        private double? rememberedTargetPrice;
 
         [NinjaScriptProperty]
         [Range(1, 500)]
@@ -56,6 +62,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                 {
                     Account.ExecutionUpdate += OnExecutionUpdateHandler;
                     Account.PositionUpdate += OnAccountPositionUpdate;
+                    Account.OrderUpdate += OnAccountOrderUpdate;
                     accountEventsSubscribed = true;
                 }
 
@@ -72,6 +79,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                 {
                     Account.ExecutionUpdate -= OnExecutionUpdateHandler;
                     Account.PositionUpdate -= OnAccountPositionUpdate;
+                    Account.OrderUpdate -= OnAccountOrderUpdate;
                     accountEventsSubscribed = false;
                 }
 
@@ -95,14 +103,41 @@ namespace NinjaTrader.NinjaScript.Strategies
             // 这里会误以为持仓还在并重新创建已越过触发价的止损单。
 		}
 		
+        // 当自动 bracket 从 Submitted/Initialized 转为可改单状态时，
+        // 再读取一次账户当前真实持仓，确保部分成交期间创建的小数量订单会被扩展到完整持仓数量。
+        private void OnAccountOrderUpdate(object sender, OrderEventArgs e)
+        {
+            if (State != State.Realtime || e == null || e.Order == null || e.Order.Instrument == null)
+                return;
+            if (e.Order.Instrument.FullName != Instrument.FullName)
+                return;
+            if (e.Order.Name != "AutoSL" && e.Order.Name != "AutoTP")
+                return;
+
+            Print(string.Format("[Bracket订单状态] 名称={0} 状态={1} 数量={2} 已成交={3} Stop={4} Limit={5}",
+                e.Order.Name, e.OrderState, e.Order.Quantity, e.Order.Filled,
+                e.Order.StopPrice, e.Order.LimitPrice));
+
+            // 只有账户确认了新价格/数量后，才更新记忆值。
+            // ChangePending / ChangeSubmitted 期间的价格仍可能是旧值，不作为最终价格记录。
+            if (e.OrderState == OrderState.Working ||
+                e.OrderState == OrderState.Accepted ||
+                e.OrderState == OrderState.PartFilled)
+            {
+                RememberConfirmedBracketPrice(e.Order);
+                SyncBracketsWithRealPosition();
+            }
+        }
+
 		private void OnAccountPositionUpdate(object sender, PositionEventArgs e)
 		{
 		    if (State != State.Realtime) return;
 		    if (e.Position == null || e.Position.Instrument == null) return;
 		    if (e.Position.Instrument.FullName != Instrument.FullName) return;
 		
-            Print(string.Format("[持仓回调] 合约={0} | 方向={1} | 手数={2} | 均价={3}",
-                e.Position.Instrument.FullName, e.MarketPosition, e.Quantity, e.AveragePrice));
+            Print(string.Format("[持仓回调] 合约={0} | 方向={1} | 事件手数={2} | Position对象手数={3} | 均价={4}",
+                e.Position.Instrument.FullName, e.MarketPosition, e.Quantity,
+                e.Position.Quantity, e.AveragePrice));
 
             // 使用事件参数携带的最新持仓快照，不再重新读取可能尚未刷新的 Account.Positions。
             SyncBracketsWithPosition(e.MarketPosition, e.AveragePrice, Math.Abs(e.Quantity));
@@ -118,6 +153,8 @@ namespace NinjaTrader.NinjaScript.Strategies
             {
                 if (p.Instrument != null && p.Instrument.FullName == Instrument.FullName)
                 {
+                    Print(string.Format("[账户持仓快照] 方向={0} 数量={1} 均价={2}",
+                        p.MarketPosition, Math.Abs(p.Quantity), p.AveragePrice));
                     SyncBracketsWithPosition(p.MarketPosition, p.AveragePrice, Math.Abs(p.Quantity));
                     return;
                 }
@@ -134,62 +171,104 @@ namespace NinjaTrader.NinjaScript.Strategies
             lock (syncLock)
             {
                 if (isSyncing)
+                {
+                    // 不丢弃同步请求：订单 Submit/Change 过程中可能同步触发账户事件。
+                    // 当前同步结束后，会重新读取 Account.Positions 再处理一次。
+                    syncPending = true;
                     return;
+                }
                 isSyncing = true;
-                try
-                {
-                    if (currentSide == MarketPosition.Flat || targetQty == 0)
-                    {
-                        lastMarketPosition = MarketPosition.Flat;
-                        CancelAutoBracketOrders();
-                        return;
-                    }
+            }
 
-                    if (lastMarketPosition == MarketPosition.Flat || lastMarketPosition != currentSide)
-                    {
-                        lastMarketPosition = currentSide;
-                        EnsureBracketOrders(currentSide, avgPrice, targetQty);
-                        return;
-                    }
-
-                    // 加减仓时只修改本脚本创建的 bracket，避免误改其他手动平仓单。
-                    List<Order> ordersToModify = new List<Order>();
-                    foreach (Order order in Account.Orders)
-                    {
-                        if (order.Instrument == null || order.Instrument.FullName != Instrument.FullName)
-                            continue;
-                        if (order.Name != "AutoSL" && order.Name != "AutoTP")
-                            continue;
-                        if (order.OrderState != OrderState.Working &&
-                            order.OrderState != OrderState.Accepted &&
-                            order.OrderState != OrderState.PartFilled)
-                            continue;
-
-                        if (order.Quantity != targetQty)
-                        {
-                            order.QuantityChanged = targetQty;
-                            ordersToModify.Add(order);
-                        }
-                    }
-
-                    if (ordersToModify.Count > 0)
-                    {
-                        Account.Change(ordersToModify.ToArray());
-                        Print(string.Format("[同步手数] 已将 {0} 张 bracket 更新为 {1}",
-                            ordersToModify.Count, targetQty));
-                    }
-
-                    EnsureBracketOrders(currentSide, avgPrice, targetQty);
-                }
-                catch (Exception ex)
-                {
-                    Print("[持仓同步异常] " + ex);
-                }
-                finally
+            try
+            {
+                SyncBracketsCore(currentSide, avgPrice, targetQty);
+            }
+            catch (Exception ex)
+            {
+                Print("[持仓同步异常] " + ex);
+            }
+            finally
+            {
+                bool runAgain;
+                lock (syncLock)
                 {
                     isSyncing = false;
+                    runAgain = syncPending;
+                    syncPending = false;
+                }
+
+                if (runAgain && State == State.Realtime)
+                    SyncBracketsWithRealPosition();
+            }
+        }
+
+        private void SyncBracketsCore(MarketPosition currentSide, double avgPrice, int targetQty)
+        {
+            if (currentSide == MarketPosition.Flat || targetQty == 0)
+            {
+                lastMarketPosition = MarketPosition.Flat;
+                CancelAutoBracketOrders();
+                return;
+            }
+
+            if (lastMarketPosition == MarketPosition.Flat || lastMarketPosition != currentSide)
+            {
+                // 新的一笔持仓周期/反向持仓使用新的默认价格，不继承上一笔交易的手动价格。
+                rememberedStopPrice = null;
+                rememberedTargetPrice = null;
+                lastMarketPosition = currentSide;
+                EnsureBracketOrders(currentSide, avgPrice, targetQty);
+                return;
+            }
+
+            // 加减仓时只修改本脚本创建的 bracket，避免误改其他手动平仓单。
+            // Submitted/Initialized 阶段通常尚不可安全改单，因此等 OrderUpdate 进入
+            // Accepted/Working 后由 OnAccountOrderUpdate 再次读取真实持仓并补做数量同步。
+            List<Order> ordersToModify = new List<Order>();
+            foreach (Order order in Account.Orders)
+            {
+                if (order.Instrument == null || order.Instrument.FullName != Instrument.FullName)
+                    continue;
+                if (order.Name != "AutoSL" && order.Name != "AutoTP")
+                    continue;
+                if (order.OrderState != OrderState.Working &&
+                    order.OrderState != OrderState.Accepted &&
+                    order.OrderState != OrderState.PartFilled)
+                    continue;
+
+                if (order.Quantity != targetQty)
+                {
+                    // 账户级 Account.Change 使用 Order 上的 *Changed 字段。
+                    // 数量同步时，把价格 Changed 字段也显式设为当前已确认价格，
+                    // 避免改单请求夹带旧的/残留的价格值，覆盖用户在 ChartTrader 手动修改的价格。
+                    if (order.OrderType == OrderType.StopMarket || order.OrderType == OrderType.StopLimit)
+                    {
+                        if (order.StopPrice > 0)
+                            order.StopPriceChanged = order.StopPrice;
+                    }
+
+                    if (order.OrderType == OrderType.Limit || order.OrderType == OrderType.StopLimit)
+                    {
+                        if (order.LimitPrice > 0)
+                            order.LimitPriceChanged = order.LimitPrice;
+                    }
+
+                    order.QuantityChanged = targetQty;
+                    Print(string.Format("[数量改单请求] 名称={0} 数量 {1}->{2} 保留 Stop={3} Limit={4}",
+                        order.Name, order.Quantity, targetQty, order.StopPrice, order.LimitPrice));
+                    ordersToModify.Add(order);
                 }
             }
+
+            if (ordersToModify.Count > 0)
+            {
+                Account.Change(ordersToModify.ToArray());
+                Print(string.Format("[同步手数] 已提交 {0} 张 bracket 数量改单，目标数量={1}；价格字段按当前订单价格保留，等待 OrderUpdate 确认。",
+                    ordersToModify.Count, targetQty));
+            }
+
+            EnsureBracketOrders(currentSide, avgPrice, targetQty);
         }
 
         private bool IsActiveOrder(Order order)
@@ -224,6 +303,13 @@ namespace NinjaTrader.NinjaScript.Strategies
             Order existingStop = FindActiveBracket("AutoSL");
             Order existingTarget = FindActiveBracket("AutoTP");
 
+            // 启动策略或持仓更新时，先从现存订单读取实际价格。
+            // 这样即使策略重载，也不会仅因本地缓存为空就把已有手动价格改回默认值。
+            if (existingStop != null)
+                RememberConfirmedBracketPrice(existingStop);
+            if (existingTarget != null)
+                RememberConfirmedBracketPrice(existingTarget);
+
             if (existingStop != null && existingTarget != null)
                 return;
 
@@ -250,20 +336,51 @@ namespace NinjaTrader.NinjaScript.Strategies
                 existingStop == null, existingTarget == null, oco);
         }
 
-        // 自动挂出初始止盈止损
+        // 只记录已被账户确认的价格，不使用 ChangePending/ChangeSubmitted 阶段的临时值。
+        private void RememberConfirmedBracketPrice(Order order)
+        {
+            if (order == null || order.Instrument == null ||
+                order.Instrument.FullName != Instrument.FullName)
+                return;
+
+            if (order.Name == "AutoSL" &&
+                (order.OrderType == OrderType.StopMarket || order.OrderType == OrderType.StopLimit) &&
+                order.StopPrice > 0)
+            {
+                rememberedStopPrice = order.StopPrice;
+                Print(string.Format("[价格记忆] 已确认 AutoSL StopPrice={0}", rememberedStopPrice.Value));
+            }
+            else if (order.Name == "AutoTP" &&
+                     (order.OrderType == OrderType.Limit || order.OrderType == OrderType.StopLimit) &&
+                     order.LimitPrice > 0)
+            {
+                rememberedTargetPrice = order.LimitPrice;
+                Print(string.Format("[价格记忆] 已确认 AutoTP LimitPrice={0}", rememberedTargetPrice.Value));
+            }
+        }
+
+        // 自动挂出初始止盈止损；补建缺失保护腿时，沿用最后一次账户确认的价格。
         private void PlaceInitialBrackets(MarketPosition marketPosition, double avgPrice,
             int qty, bool createStop, bool createTarget, string oco)
         {
             OrderAction exitAction = marketPosition == MarketPosition.Long
                 ? OrderAction.Sell : OrderAction.BuyToCover;
 
-            double slPrice = marketPosition == MarketPosition.Long
+            double defaultSlPrice = marketPosition == MarketPosition.Long
                 ? Instrument.MasterInstrument.RoundToTickSize(avgPrice - StopLossTicks * TickSize)
                 : Instrument.MasterInstrument.RoundToTickSize(avgPrice + StopLossTicks * TickSize);
 
-            double tpPrice = marketPosition == MarketPosition.Long
+            double defaultTpPrice = marketPosition == MarketPosition.Long
                 ? Instrument.MasterInstrument.RoundToTickSize(avgPrice + TakeProfitTicks * TickSize)
                 : Instrument.MasterInstrument.RoundToTickSize(avgPrice - TakeProfitTicks * TickSize);
+
+            double slPrice = rememberedStopPrice.HasValue ? rememberedStopPrice.Value : defaultSlPrice;
+            double tpPrice = rememberedTargetPrice.HasValue ? rememberedTargetPrice.Value : defaultTpPrice;
+
+            if (createStop)
+                rememberedStopPrice = slPrice;
+            if (createTarget)
+                rememberedTargetPrice = tpPrice;
 
             List<Order> ordersToSubmit = new List<Order>();
             Print(string.Format("[Bracket] 方向={0} 手数={1} 均价={2} SL={3} TP={4}",
