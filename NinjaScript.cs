@@ -58,14 +58,14 @@ namespace NinjaTrader.NinjaScript.Strategies
         private bool startupExistingPositionWarningPrinted;
 
         [NinjaScriptProperty]
-        [Range(1, 500)]
-        [Display(Name = "默认止损 (Ticks)", Description = "新仓位建立时，初始止损距离", Order = 1, GroupName = "风控参数")]
-        public int StopLossTicks { get; set; }
+        [Range(0.01, 1000000.0)]
+        [Display(Name = "初始止损风险金额", Description = "按整个初始持仓的金额预算计算止损距离；MNQ/NQ 的金额单位为 USD。持仓数量变化后只同步订单数量，不重新计算价格。", Order = 1, GroupName = "风控参数")]
+        public double StopLossRiskAmount { get; set; }
 
         [NinjaScriptProperty]
-        [Range(1, 1000)]
-        [Display(Name = "默认止盈 (Ticks)", Description = "新仓位建立时，初始止盈距离", Order = 2, GroupName = "风控参数")]
-        public int TakeProfitTicks { get; set; }
+        [Range(0.01, 1000000.0)]
+        [Display(Name = "初始止盈目标金额", Description = "按整个初始持仓的目标金额计算止盈距离；MNQ/NQ 的金额单位为 USD。可独立设置止盈金额。", Order = 2, GroupName = "风控参数")]
+        public double TakeProfitTargetAmount { get; set; }
 
         [NinjaScriptProperty]
         [Range(0, 50)]
@@ -76,13 +76,13 @@ namespace NinjaTrader.NinjaScript.Strategies
         {
             if (State == State.SetDefaults)
             {
-                Description = "只管理本实例创建的自动止损止盈：开仓创建，持仓变化只同步数量，平仓撤销本实例订单；Move to BE 按钮仅移动本实例止损价格。";
+                Description = "只管理本实例创建的自动止损止盈：初始距离按金额预算和开仓数量计算；持仓变化只同步数量，价格不重算；平仓撤销本实例订单；Move to BE 仅移动本实例止损价格。";
                 Name = "PositionSyncAndBE";
                 Calculate = Calculate.OnEachTick;
                 IsOverlay = true;
 
-                StopLossTicks = 40;
-                TakeProfitTicks = 80;
+                StopLossRiskAmount = 10.0;
+                TakeProfitTargetAmount = 20.0;
                 BreakevenOffsetTicks = 2;
             }
             else if (State == State.Realtime)
@@ -97,8 +97,8 @@ namespace NinjaTrader.NinjaScript.Strategies
                     return;
 
                 instanceToken = Guid.NewGuid().ToString("N").Substring(0, 8).ToUpperInvariant();
-                stopOrderName = "PS6SL" + instanceToken;
-                targetOrderName = "PS6TP" + instanceToken;
+                stopOrderName = "PS7SL" + instanceToken;
+                targetOrderName = "PS7TP" + instanceToken;
 
                 // 第一次读取只建立基线：不接管策略启动前已经存在的仓位或订单。
                 MarketPosition initialSide;
@@ -429,6 +429,57 @@ namespace NinjaTrader.NinjaScript.Strategies
             CreateInitialBracketOrders(side, averagePrice, quantity);
         }
 
+        // 根据整笔初始持仓的金额预算计算距离。
+        // TickValuePerContract = PointValue * TickSize。
+        // DistanceTicks = Amount / (TickValuePerContract * Quantity)。
+        // 使用向下取整，避免理论价格风险超过设置金额；若不足 1 Tick，则至少使用 1 Tick 并打印警告。
+        private int CalculateDistanceTicksFromAmount(double amount, int quantity, string label)
+        {
+            if (Instrument == null || Instrument.MasterInstrument == null)
+                throw new InvalidOperationException("无法读取当前合约的 MasterInstrument 参数。");
+
+            if (quantity <= 0)
+                throw new ArgumentOutOfRangeException("quantity", "持仓数量必须大于 0。");
+
+            double pointValue = Instrument.MasterInstrument.PointValue;
+            double instrumentTickSize = Instrument.MasterInstrument.TickSize;
+            double tickValuePerContract = pointValue * instrumentTickSize;
+
+            if (double.IsNaN(pointValue) || double.IsInfinity(pointValue) || pointValue <= 0 ||
+                double.IsNaN(instrumentTickSize) || double.IsInfinity(instrumentTickSize) || instrumentTickSize <= 0 ||
+                double.IsNaN(tickValuePerContract) || double.IsInfinity(tickValuePerContract) || tickValuePerContract <= 0)
+            {
+                throw new InvalidOperationException(string.Format(
+                    "合约每 Tick 价值无效。PointValue={0}, TickSize={1}", pointValue, instrumentTickSize));
+            }
+
+            if (double.IsNaN(amount) || double.IsInfinity(amount) || amount <= 0)
+                throw new ArgumentOutOfRangeException("amount", "金额必须是大于 0 的有效数字。");
+
+            double rawTicks = amount / (tickValuePerContract * quantity);
+            if (double.IsNaN(rawTicks) || double.IsInfinity(rawTicks) || rawTicks > int.MaxValue)
+                throw new InvalidOperationException("计算得到的 Tick 距离超出有效范围。");
+
+            int distanceTicks = (int)Math.Floor(rawTicks + 1e-10);
+            if (distanceTicks < 1)
+            {
+                distanceTicks = 1;
+                double minimumOneTickRisk = tickValuePerContract * quantity;
+                Print(string.Format(
+                    "[金额风险警告] {0}金额 {1:F2} 小于当前持仓 1 Tick 的价值 {2:F2}；距离至少为 1 Tick，实际理论金额将超过设置值。",
+                    label, amount, minimumOneTickRisk));
+            }
+
+            double calculatedAmount = distanceTicks * tickValuePerContract * quantity;
+            string instrumentCurrency = Instrument.MasterInstrument.Currency.ToString();
+            Print(string.Format(
+                "[金额距离计算] {0} | 合约={1} | PointValue={2} | TickSize={3} | 单手Tick价值={4:F4} {5} | 数量={6} | 设置金额={7:F2} | 距离={8} ticks | 理论金额={9:F2} {5}",
+                label, Instrument.FullName, pointValue, instrumentTickSize, tickValuePerContract,
+                instrumentCurrency, quantity, amount, distanceTicks, calculatedAmount));
+
+            return distanceTicks;
+        }
+
         private void CreateInitialBracketOrders(MarketPosition side, double averagePrice, int quantity)
         {
             if (Account == null || quantity <= 0 || side == MarketPosition.Flat)
@@ -438,15 +489,20 @@ namespace NinjaTrader.NinjaScript.Strategies
                 ? OrderAction.Sell
                 : OrderAction.BuyToCover;
 
+            // 风险金额按创建 bracket 时的当前持仓数量计算。之后加减仓只同步订单数量，价格不重算。
+            int stopDistanceTicks = CalculateDistanceTicksFromAmount(StopLossRiskAmount, quantity, "初始止损");
+            int targetDistanceTicks = CalculateDistanceTicksFromAmount(TakeProfitTargetAmount, quantity, "初始止盈");
+            double instrumentTickSize = Instrument.MasterInstrument.TickSize;
+
             double stopPrice = side == MarketPosition.Long
-                ? Instrument.MasterInstrument.RoundToTickSize(averagePrice - StopLossTicks * TickSize)
-                : Instrument.MasterInstrument.RoundToTickSize(averagePrice + StopLossTicks * TickSize);
+                ? Instrument.MasterInstrument.RoundToTickSize(averagePrice - stopDistanceTicks * instrumentTickSize)
+                : Instrument.MasterInstrument.RoundToTickSize(averagePrice + stopDistanceTicks * instrumentTickSize);
 
             double targetPrice = side == MarketPosition.Long
-                ? Instrument.MasterInstrument.RoundToTickSize(averagePrice + TakeProfitTicks * TickSize)
-                : Instrument.MasterInstrument.RoundToTickSize(averagePrice - TakeProfitTicks * TickSize);
+                ? Instrument.MasterInstrument.RoundToTickSize(averagePrice + targetDistanceTicks * instrumentTickSize)
+                : Instrument.MasterInstrument.RoundToTickSize(averagePrice - targetDistanceTicks * instrumentTickSize);
 
-            string ocoId = "PSBE6_" + Guid.NewGuid().ToString("N");
+            string ocoId = "PSBE7_" + Guid.NewGuid().ToString("N");
             AddOwnedOcoId(ocoId);
             activeOcoId = ocoId;
             managedSide = side;
@@ -485,8 +541,9 @@ namespace NinjaTrader.NinjaScript.Strategies
                 Account.Submit(new Order[] { stopOrder, targetOrder });
 
                 Print(string.Format(
-                    "[初始 bracket 已提交] OCO={0} | 方向={1} | 数量={2} | SL={3} | TP={4}",
-                    ocoId, side, quantity, stopPrice, targetPrice));
+                    "[初始 bracket 已提交] OCO={0} | 方向={1} | 数量={2} | SL={3} ({4} ticks / 金额预算 {5:F2}) | TP={6} ({7} ticks / 金额目标 {8:F2})",
+                    ocoId, side, quantity, stopPrice, stopDistanceTicks, StopLossRiskAmount,
+                    targetPrice, targetDistanceTicks, TakeProfitTargetAmount));
             }
             catch (Exception ex)
             {
