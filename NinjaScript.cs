@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
@@ -174,6 +175,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         private Button clearLogButton;
         private bool cleanedUp;
         private bool initialSnapshotApplied;
+        private bool initialInstrumentLinked;
         private bool updatingInstrumentSelector;
         private bool configuringFromUi;
         private Instrument linkedInstrument;
@@ -188,6 +190,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         public PositionManagerTab()
         {
             BuildUi();
+            ApplyPersistedRiskSettings();
             AttachManager();
             RefreshFromManager();
 
@@ -461,10 +464,18 @@ namespace NinjaTrader.NinjaScript.AddOns
                 targetRiskInput.Text = snapshot.TakeProfitTargetAmount.ToString("0.##", CultureInfo.InvariantCulture);
                 beOffsetInput.Text = snapshot.BreakevenOffsetTicks.ToString(CultureInfo.InvariantCulture);
                 initialSnapshotApplied = true;
+            }
 
+            // 输入框的值来自持久化设置，但合约联动仍需在重开面板时恢复一次。
+            if (snapshot.IsConfigured && !initialInstrumentLinked)
+            {
                 Instrument activeInstrument = NinjaTrader.Cbi.Instrument.GetInstrument(snapshot.ActiveInstrumentName);
-                if (activeInstrument != null && linkedInstrument == null)
-                    SetLinkedInstrument(activeInstrument, false);
+                if (activeInstrument != null)
+                {
+                    if (linkedInstrument == null)
+                        SetLinkedInstrument(activeInstrument, false);
+                    initialInstrumentLinked = true;
+                }
             }
 
             foreach (string line in manager.GetRecentLogs())
@@ -476,7 +487,65 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         private void OnRiskInputCommitted(object sender, EventArgs e)
         {
+            // 先落盘，再应用：即使因持仓锁定而无法切换监控目标，用户刚输入的风险参数也不会丢。
+            TrySaveRiskSettings();
             TryAutoConfigure("risk settings changed");
+        }
+
+        // 打开面板时显示上次保存的值（无需账户/合约已配置）。
+        private void ApplyPersistedRiskSettings()
+        {
+            try
+            {
+                PositionManagerService manager = PositionManagerAddOn.Manager;
+                if (manager == null)
+                    return;
+
+                double stopAmount;
+                double targetAmount;
+                int beOffsetTicks;
+                manager.GetRiskSettings(out stopAmount, out targetAmount, out beOffsetTicks);
+
+                if (stopAmount > 0)
+                    stopRiskInput.Text = stopAmount.ToString("0.##", CultureInfo.InvariantCulture);
+                if (targetAmount > 0)
+                    targetRiskInput.Text = targetAmount.ToString("0.##", CultureInfo.InvariantCulture);
+                if (beOffsetTicks >= 0 && beOffsetTicks <= 50)
+                    beOffsetInput.Text = beOffsetTicks.ToString(CultureInfo.InvariantCulture);
+
+                // 初值已从持久化设置填入；避免后续快照在用户编辑时又覆盖输入框。
+                initialSnapshotApplied = true;
+            }
+            catch (Exception ex)
+            {
+                LogLocal("[设置载入失败] " + ex.Message);
+            }
+        }
+
+        private void TrySaveRiskSettings()
+        {
+            try
+            {
+                PositionManagerService manager = PositionManagerAddOn.Manager;
+                if (manager == null)
+                    return;
+
+                double stopAmount;
+                double targetAmount;
+                double beOffsetTicks;
+                if (!stopRiskInput.TryGetValue(out stopAmount) || stopAmount <= 0)
+                    return;
+                if (!targetRiskInput.TryGetValue(out targetAmount) || targetAmount <= 0)
+                    return;
+                if (!beOffsetInput.TryGetValue(out beOffsetTicks) || beOffsetTicks < 0 || beOffsetTicks > 50)
+                    return;
+
+                manager.SaveRiskSettings(stopAmount, targetAmount, (int)Math.Round(beOffsetTicks));
+            }
+            catch (Exception ex)
+            {
+                LogLocal("[设置保存失败] " + ex.Message);
+            }
         }
 
         private void TryAutoConfigure(string reason)
@@ -1090,6 +1159,10 @@ namespace NinjaTrader.NinjaScript.AddOns
         private double stopLossRiskAmount = 10.0;
         private double takeProfitTargetAmount = 20.0;
         private int breakevenOffsetTicks = 2;
+
+        // 风险参数的持久化：写在 NinjaTrader 用户目录下，下次启动自动载入。
+        private string settingsFilePath;
+        private string lastSavedSettingsSignature = string.Empty;
         private double lastBid;
         private double lastAsk;
 
@@ -1167,6 +1240,9 @@ namespace NinjaTrader.NinjaScript.AddOns
             instanceToken = Guid.NewGuid().ToString("N").Substring(0, 8).ToUpperInvariant();
             stopOrderName = "PM" + instanceToken + "SL";
             targetOrderName = "PM" + instanceToken + "TP";
+
+            // 启动时载入上次保存的风险参数（Stop Loss $ / Take Profit $ / BE offset）。
+            LoadSettings();
         }
 
         public bool Configure(Account selectedAccount, Instrument selectedInstrument,
@@ -1274,6 +1350,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
 
             lastStatusMessage = "Monitoring active";
+            SaveSettings();
             PublishSnapshot();
             message = string.Format("账户={0} | 合约={1} | 初始止损金额={2:F2} | 初始止盈金额={3:F2} | BE偏移={4} ticks。后台监控独立于窗口运行。",
                 account.Name, instrument.FullName, stopLossRiskAmount, takeProfitTargetAmount, breakevenOffsetTicks);
@@ -2660,17 +2737,31 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (!isManagingPosition)
                 return latestQuantity > 0 ? "Position is not managed (existing position at monitor start or not owned by this AddOn)." : "No managed bracket";
 
-            List<string> parts = new List<string>();
+            // 只显示"当前仍然有效"的 SL/TP（Working / Accepted / PartFilled / 过渡中）。
+            // 已 Cancelled / Filled / Rejected 的历史订单不再显示，避免把多轮持仓的旧单混在一起。
+            string stopText = null;
+            string targetText = null;
+
             foreach (Order order in GetAccountOrdersSnapshot())
             {
-                if (!IsOurOrder(order))
+                if (!IsOurOrder(order) || !IsActiveOrPendingState(order.OrderState))
                     continue;
-                if (order.Name == stopOrderName)
-                    parts.Add(string.Format("SL {0} | Qty {1} | {2}", order.OrderState, order.Quantity, order.StopPrice));
-                else if (order.Name == targetOrderName)
-                    parts.Add(string.Format("TP {0} | Qty {1} | {2}", order.OrderState, order.Quantity, order.LimitPrice));
+
+                if (order.Name == stopOrderName && stopText == null)
+                    stopText = string.Format("SL {0} | Qty {1} | {2}", order.OrderState, order.Quantity, order.StopPrice);
+                else if (order.Name == targetOrderName && targetText == null)
+                    targetText = string.Format("TP {0} | Qty {1} | {2}", order.OrderState, order.Quantity, order.LimitPrice);
             }
-            return parts.Count == 0 ? "Managed OCO has no visible active order; check Orders tab." : string.Join("\n", parts.ToArray());
+
+            if (stopText == null && targetText == null)
+                return "No active SL/TP right now. Check the Orders tab.";
+
+            List<string> parts = new List<string>();
+            if (stopText != null)
+                parts.Add(stopText);
+            if (targetText != null)
+                parts.Add(targetText);
+            return string.Join("\n", parts.ToArray());
         }
 
         private void ReadPosition(Account sourceAccount, Instrument sourceInstrument,
@@ -2701,6 +2792,161 @@ namespace NinjaTrader.NinjaScript.AddOns
             {
                 TryLogSafe("[读取持仓异常] " + ex.Message);
             }
+        }
+
+        // ------------------------------------------------------------------
+        // 风险参数持久化（Stop Loss $ / Take Profit $ / BE offset ticks）
+        // ------------------------------------------------------------------
+        public void GetRiskSettings(out double stopAmount, out double targetAmount, out int beOffsetTicks)
+        {
+            stopAmount = stopLossRiskAmount;
+            targetAmount = takeProfitTargetAmount;
+            beOffsetTicks = breakevenOffsetTicks;
+        }
+
+        // 面板在用户提交输入时调用：立即更新内存值并落盘。
+        // 即使此时还没选好账户/合约（Configure 未执行），参数也不会丢。
+        public void SaveRiskSettings(double stopAmount, double targetAmount, int beOffsetTicks)
+        {
+            try
+            {
+                if (!IsValidRiskSettings(stopAmount, targetAmount, beOffsetTicks))
+                    return;
+
+                bool changed = Math.Abs(stopLossRiskAmount - stopAmount) > 1e-9 ||
+                               Math.Abs(takeProfitTargetAmount - targetAmount) > 1e-9 ||
+                               breakevenOffsetTicks != beOffsetTicks;
+
+                stopLossRiskAmount = stopAmount;
+                takeProfitTargetAmount = targetAmount;
+                breakevenOffsetTicks = beOffsetTicks;
+
+                SaveSettings();
+                if (changed)
+                    PublishSnapshot();
+            }
+            catch (Exception ex)
+            {
+                TryLogSafe("[设置保存失败] " + ex.Message);
+            }
+        }
+
+        private static bool IsValidRiskSettings(double stopAmount, double targetAmount, int beOffsetTicks)
+        {
+            return stopAmount > 0 && stopAmount <= 100000 &&
+                   targetAmount > 0 && targetAmount <= 100000 &&
+                   beOffsetTicks >= 0 && beOffsetTicks <= 50;
+        }
+
+        private void LoadSettings()
+        {
+            try
+            {
+                string path = ResolveSettingsPath();
+                if (!File.Exists(path))
+                {
+                    lastSavedSettingsSignature = SettingsSignature();
+                    return;
+                }
+
+                double stop = stopLossRiskAmount;
+                double target = takeProfitTargetAmount;
+                int be = breakevenOffsetTicks;
+
+                foreach (string raw in File.ReadAllLines(path))
+                {
+                    string line = (raw ?? string.Empty).Trim();
+                    if (line.Length == 0 || line.StartsWith("#", StringComparison.Ordinal))
+                        continue;
+
+                    int separator = line.IndexOf('=');
+                    if (separator <= 0)
+                        continue;
+
+                    string key = line.Substring(0, separator).Trim();
+                    string valueText = line.Substring(separator + 1).Trim();
+                    double parsed;
+                    if (!double.TryParse(valueText, NumberStyles.Float, CultureInfo.InvariantCulture, out parsed))
+                        continue;
+
+                    if (key == "StopLossRiskAmount")
+                        stop = parsed;
+                    else if (key == "TakeProfitTargetAmount")
+                        target = parsed;
+                    else if (key == "BreakevenOffsetTicks")
+                        be = (int)Math.Round(parsed);
+                }
+
+                if (IsValidRiskSettings(stop, target, be))
+                {
+                    stopLossRiskAmount = stop;
+                    takeProfitTargetAmount = target;
+                    breakevenOffsetTicks = be;
+                }
+
+                lastSavedSettingsSignature = SettingsSignature();
+                TryLogSafe(string.Format("[设置已载入] Stop Loss=${0:F2} | Take Profit=${1:F2} | BE offset={2} ticks | 文件={3}",
+                    stopLossRiskAmount, takeProfitTargetAmount, breakevenOffsetTicks, path));
+            }
+            catch (Exception ex)
+            {
+                TryLogSafe("[设置读取失败] " + ex.Message);
+            }
+        }
+
+        private void SaveSettings()
+        {
+            try
+            {
+                string signature = SettingsSignature();
+                if (string.Equals(signature, lastSavedSettingsSignature, StringComparison.Ordinal))
+                    return;
+
+                string path = ResolveSettingsPath();
+                List<string> lines = new List<string>();
+                lines.Add("# Position Manager AddOn " + PositionManagerAddOn.BuildTag + " settings (auto-generated).");
+                lines.Add("StopLossRiskAmount=" + stopLossRiskAmount.ToString("0.##", CultureInfo.InvariantCulture));
+                lines.Add("TakeProfitTargetAmount=" + takeProfitTargetAmount.ToString("0.##", CultureInfo.InvariantCulture));
+                lines.Add("BreakevenOffsetTicks=" + breakevenOffsetTicks.ToString(CultureInfo.InvariantCulture));
+
+                File.WriteAllLines(path, lines.ToArray());
+                lastSavedSettingsSignature = signature;
+            }
+            catch (Exception ex)
+            {
+                TryLogSafe("[设置保存失败] " + ex.Message);
+            }
+        }
+
+        private string SettingsSignature()
+        {
+            return stopLossRiskAmount.ToString("0.###", CultureInfo.InvariantCulture) + "|" +
+                   takeProfitTargetAmount.ToString("0.###", CultureInfo.InvariantCulture) + "|" +
+                   breakevenOffsetTicks.ToString(CultureInfo.InvariantCulture);
+        }
+
+        private string ResolveSettingsPath()
+        {
+            if (!string.IsNullOrEmpty(settingsFilePath))
+                return settingsFilePath;
+
+            string directory = null;
+            try
+            {
+                directory = Core.Globals.UserDataDir;
+            }
+            catch
+            {
+            }
+
+            if (string.IsNullOrEmpty(directory))
+            {
+                string documents = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+                directory = Path.Combine(documents, "NinjaTrader 8");
+            }
+
+            settingsFilePath = Path.Combine(directory, "PositionManagerAddOn.settings.txt");
+            return settingsFilePath;
         }
 
         private void PublishSnapshot()
