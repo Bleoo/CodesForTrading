@@ -17,7 +17,7 @@ using NinjaTrader.Gui.Tools;
 using NinjaTrader.NinjaScript;
 #endregion
 
-// Position Manager AddOn  ---  v13.4
+// Position Manager AddOn  ---  v13.5
 //
 // 设计原则（与 PositionSyncAndBE 一致，并把"保护"做到底）：
 //   A. 只有"从确认空仓 -> 新开仓"才计算一次初始 SL/TP。同一个持仓周期内，
@@ -70,6 +70,13 @@ using NinjaTrader.NinjaScript;
 //      以及中间一瞬间保护量偏小。
 //   3. 若最终成交少于下单量，保护腿数量由手数同步自动向下收敛（既有行为）。
 //
+// v13.5 相对 v13.4 的改动（入场单可观测性）：
+//   1. ProcessOrderUpdate 不再静默丢弃入场单（PM{token}ENTRY###）：新增 HandleEntryOrderUpdate()，
+//      只打「Filled / Rejected / Cancelled」，不打 Initialized/Submitted/Working，避免刷屏。
+//   2. 入场单被拒或被撤且 Filled == 0 时，清掉 pendingEntryQuantity / pendingEntryOrder 并显式告警。
+//      修掉的缺陷：建仓失败后残留的下单量会污染下一次建仓（1 手持仓被挂上 3 手的保护单）。
+//   3. 不新增任何 CreateOrder / Submit / Cancel / Change 调用；SL、TP、TP1 的时序、数量、价格完全不变。
+//
 // v13 相对上一版的改动：
 //   1. 删除面板上的 AUTO ORDER SAFETY（开关 + Resume 按钮）。手数同步恒定开启。
 //   2. 新增 bracketIssuedForCurrentPosition 闸门：一个持仓周期只允许创建一次初始
@@ -81,7 +88,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 {
     public class PositionManagerAddOn : AddOnBase
     {
-        public const string BuildTag = "v13.4";
+        public const string BuildTag = "v13.5";
 
         public static PositionManagerService Manager { get; private set; }
 
@@ -2264,7 +2271,13 @@ namespace NinjaTrader.NinjaScript.AddOns
             bool ourOrder = IsOurOrder(order);
             bool isFlatAllOrder = !string.IsNullOrEmpty(flatAllCloseOrderName) && order.Name == flatAllCloseOrderName;
             if (!ourOrder && !isFlatAllOrder)
+            {
+                // 入场单：只做可见性与残留清理，不创建、不修改、不撤销任何订单。
+                if (!string.IsNullOrEmpty(order.Name) &&
+                    order.Name.StartsWith("PM" + instanceToken + "ENTRY", StringComparison.Ordinal))
+                    HandleEntryOrderUpdate(order);
                 return;
+            }
 
             Log(string.Format("[订单状态] {0} | {1} | Qty={2} Filled={3} Stop={4} Limit={5} Id={6}",
                 order.Name, order.OrderState, order.Quantity, order.Filled, order.StopPrice, order.LimitPrice, order.OrderId));
@@ -2333,6 +2346,44 @@ namespace NinjaTrader.NinjaScript.AddOns
             ReadPosition(account, instrument, out side, out quantity, out averagePrice);
             LogPositionIfChanged("OrderUpdate/" + order.OrderState, side, quantity, averagePrice);
             ProcessPositionSnapshot(side, averagePrice, quantity);
+        }
+
+        // 入场单的可观测性：只打「终态」与「成交」，正常路径不刷屏（避免每张单刷 4~5 行）。
+        // 这里不执行任何订单动作 —— 不建单、不改单、不撤单，只清掉本地的待建仓残留。
+        private void HandleEntryOrderUpdate(Order order)
+        {
+            if (order == null)
+                return;
+
+            if (order.OrderState == OrderState.Filled)
+            {
+                Log(string.Format("[入场单成交] {0} | {1}/{2} 手", order.Name, order.Filled, order.Quantity));
+                return;
+            }
+
+            if (order.OrderState == OrderState.Rejected)
+                ClearPendingEntry(order, "被拒绝");
+            else if (order.OrderState == OrderState.Cancelled)
+                ClearPendingEntry(order, "被撤销");
+        }
+
+        // 按「市价单全成或全拒」的前提，只处理 Filled == 0 的终态。
+        // 部分成交后剩余被撤不在处理范围：此时 bracket 已按下单量建好，剩余量由手数同步收敛。
+        private void ClearPendingEntry(Order order, string stateText)
+        {
+            if (order == null || order.Filled > 0)
+                return;
+
+            if (pendingEntryOrder != null && pendingEntryOrder.Name != order.Name)
+                return;   // 不是本次待建仓的那张入场单
+
+            pendingEntryQuantity = 0;
+            pendingEntryOrder = null;
+            pendingEntryOrderUtc = DateTime.MinValue;
+
+            Log(string.Format("[入场单{0}] {1} | {2} 手 | 本次未建仓，已清除待建仓数量。"
+                + "请检查下单参数与账户状态；本程序不会因此创建任何保护单。",
+                stateText, order.Name, order.Quantity));
         }
 
         private void TrackCurrentBracketOrderReference(Order order)

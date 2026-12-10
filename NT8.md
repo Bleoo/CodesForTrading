@@ -4,7 +4,7 @@
 
 所有结论均以本仓库 `NinjaScript.cs` 的实际运行日志为依据，日志片段来自真实成交（MNQ，PAAPEX / Rithmic 通道）。
 
-> **版本对应**：本文对应代码基线 `14dcdde` + `v13.4`（TP1 第一止盈、TP1 成交后自动保本、Move to BE 按字面执行、按下单数量建仓）。行号为当前版本的近似值，改动后请用方法名检索。
+> **版本对应**：本文对应代码基线 `14dcdde` + `v13.5`（TP1 第一止盈、TP1 成交后自动保本、Move to BE 按字面执行、按下单数量建仓、入场单可观测）。行号为当前版本的近似值，改动后请用方法名检索。
 > 文中凡标注「已回退」的设计，指 2026-12-10 曾被实现、随后按用户要求整体回退的方案，仅作知识保留，**不在当前代码中**。
 
 ---
@@ -22,6 +22,7 @@
 | 已实现 | TP1 允许挂在自动止盈外侧；SL/TP 成交即撤 TP1 | v13.3 调整 |
 | 已实现 | Move to BE 按字面执行（可从更有利价挪回保本） | v13.3 调整 |
 | 已实现 | 建仓按「下单数量」计算保护价与 TP1 数量 | v13.4 新增 |
+| 已实现 | 入场单终态可见（成交/被拒/被撤）+ 建仓失败清残留 | v13.5 新增 |
 | 已回退 | 成交封闸 `RegisterExitLegFill` / `exitInProgress` | 不在代码中 |
 | 已回退 | 价格护栏 `IsExitPriceSafe`（拒发"提交即成交"的腿） | 不在代码中 |
 | 已回退 | `CreateFreshOcoId()`（补腿强制新建 OCO ID） | 不在代码中 |
@@ -181,28 +182,30 @@ private string QuantitySyncKey(Order order)
 
 | 方法 | 近似行号 | 职责 |
 |---|---|---|
-| `Log` | 1872 | 面板日志 + Output 输出 |
-| `AllowOrderOperation` | 1913 | 全局限流（60 秒 20 次） |
-| `ProcessPositionSnapshot` | 2119 | 持仓快照总入口；周期切换、数量同步、补腿调度 |
-| `ProcessOrderUpdate` | 2259 | 订单事件入口；OCO 自愈登记、价格守护、价格捕获、TP1 自动保本排队、成交即撤 TP1 |
-| `CaptureConfirmedManagedPrice` | 2367 | 记录经纪商确认后的工作价（记忆价） |
-| `RunPriceGuard` | 2410 | 价格守护：改单后工作价偏离已确认价则纠正一次 |
-| `SynchronizeOwnedBracketQuantity` | 2475 | 只改数量，显式携带当前确认价；建仓成交中暂停 |
-| `SynchronizeTp1Quantity` | 2551 | TP1 数量只向下收敛（不得超过持仓） |
-| `ArmAutoBreakevenAfterTp1` | 2604 | TP1 成交后排 600 ms 自动保本 |
-| `ExecuteAutoBreakevenAfterTp1` | 2615 | 调用 `MoveStopToBreakeven(false, …)` 并记录结果 |
-| `CancelTp1AfterPositionClosed` | 2635 | SL/TP 吃干净仓位时立即撤 TP1 |
-| `MoveStopToBreakeven` | 1702 / 1708 | 面板入口 / 带 `allowLoosen` 的实现 |
-| `QuantitySyncKey` | 2711 | 尝试计数键（`OrderId`） |
-| `EnsureManagedBracketCoverage` | 2759 | 保护腿覆盖检查与补腿 |
-| `CancelAllOwnedBracketOrders` | 2953 | 只撤本实例订单（含 TP1） |
-| `HasActiveOurExitLegs` | 2982 | 是否仍有本实例活动订单 |
-| `IsOurOrder` | 3012 | 归属判定（订单名主键） |
-| `ResetManagedCycleState` | 3329 | 周期重置 |
-| `FinalizeManagedPositionFlat` | 3362 | 空仓确认后的收尾 |
-| `TryCreatePendingBracket` | 3374 | 待建 bracket 调度 |
-| `CreateInitialBracketOrders` | 3427 | 新持仓周期建立初始 SL/TP（+ TP1） |
-| `HandleFlatAllFilled` | 3615 | Flat All 成交后的全撤流程 |
+| `Log` | 1879 | 面板日志 + Output 输出 |
+| `AllowOrderOperation` | 1920 | 全局限流（60 秒 20 次） |
+| `ProcessPositionSnapshot` | 2126 | 持仓快照总入口；周期切换、数量同步、补腿调度 |
+| `ProcessOrderUpdate` | 2266 | 订单事件入口；OCO 自愈登记、价格守护、价格捕获、TP1 自动保本排队、成交即撤 TP1 |
+| `HandleEntryOrderUpdate` | 2353 | 入场单终态可见性（Filled/Rejected/Cancelled） |
+| `ClearPendingEntry` | 2372 | 建仓失败时清 pendingEntryQuantity / pendingEntryOrder |
+| `CaptureConfirmedManagedPrice` | 2418 | 记录经纪商确认后的工作价（记忆价） |
+| `RunPriceGuard` | 2461 | 价格守护：改单后工作价偏离已确认价则纠正一次 |
+| `SynchronizeOwnedBracketQuantity` | 2526 | 只改数量，显式携带当前确认价；建仓成交中暂停 |
+| `SynchronizeTp1Quantity` | 2602 | TP1 数量只向下收敛（不得超过持仓） |
+| `ArmAutoBreakevenAfterTp1` | 2655 | TP1 成交后排 600 ms 自动保本 |
+| `ExecuteAutoBreakevenAfterTp1` | 2666 | 调用 `MoveStopToBreakeven(false, …)` 并记录结果 |
+| `CancelTp1AfterPositionClosed` | 2686 | SL/TP 吃干净仓位时立即撤 TP1 |
+| `MoveStopToBreakeven` | 1709 / 1715 | 面板入口 / 带 `allowLoosen` 的实现 |
+| `QuantitySyncKey` | 2762 | 尝试计数键（`OrderId`） |
+| `EnsureManagedBracketCoverage` | 2810 | 保护腿覆盖检查与补腿 |
+| `CancelAllOwnedBracketOrders` | 3004 | 只撤本实例订单（含 TP1） |
+| `HasActiveOurExitLegs` | 3033 | 是否仍有本实例活动订单 |
+| `IsOurOrder` | 3063 | 归属判定（订单名主键） |
+| `ResetManagedCycleState` | 3380 | 周期重置 |
+| `FinalizeManagedPositionFlat` | 3413 | 空仓确认后的收尾 |
+| `TryCreatePendingBracket` | 3425 | 待建 bracket 调度 |
+| `CreateInitialBracketOrders` | 3478 | 新持仓周期建立初始 SL/TP（+ TP1） |
+| `HandleFlatAllFilled` | 3666 | Flat All 成交后的全撤流程 |
 
 ---
 
@@ -341,16 +344,34 @@ private string QuantitySyncKey(Order order)
 
 | # | 问题 | 处置 | 依据 |
 |---|---|---|---|
-| 1 | `pendingEntryQuantity` 在入场单被拒后残留，污染下一次建仓 | 待评估 | 见对话记录 |
+| 1 | `pendingEntryQuantity` 在入场单被拒后残留，污染下一次建仓 | **已修复（v13.5）** | 入场单终态时清零 |
 | 2 | 补腿复用同一 OCO ID（`repairOco = activeOcoId`） | **已接受，不修** | 与第 9 节的"平仓时改 OCO 失败弹窗"同源；用户明确接受该弹窗 |
 | 3 | 无成交封闸，`Filled` 仍可能被当作"腿丢失" | **已接受，不修** | 同上：症状即是那个已被接受的弹窗，交易过程未出现逻辑错误 |
-| 4 | 入场单状态全程静默（被拒/被撤无日志） | 待评估 | — |
-| 5 | `Submit` 抛异常后本地单停在 `Initialized`，程序误判"已有保护" | 待评估 | — |
-| 6 | 3 秒窗口到期后若仍在分批成交，会出现改单抖动 | 待评估 | 是"按下单量建仓"的固有代价 |
+| 4 | 入场单状态全程静默（被拒/被撤无日志） | **已修复（v13.5）** | 只打终态与成交 |
+| 5 | `Submit` 抛异常后本地单停在 `Initialized`，程序误判"已有保护" | **关闭** | 只在 Submit 同步抛异常时出现（连接瞬断/合约不可交易），概率低；Flat All 会一并撤掉并复位周期 |
+| 6 | 3 秒窗口到期后若仍在分批成交，会出现改单抖动 | **关闭** | 前提是"市价单按全成算"，不存在部分成交 |
 | 7 | TP1 与 SL/TP 无 OCO 关联，极端行情下可能同帧成交 | **不考虑** | 用户明确：不考虑极端行情 |
 | 8 | 自动保本只认 `Filled`，部分成交不触发 | **预期行为，非缺陷** | 见下 |
-| 9 | 补腿用 `positionQuantity`、建仓用 `plannedQuantity`，窗口内可能不一致 | 待评估 | — |
+| 9 | 补腿用 `positionQuantity`、建仓用 `plannedQuantity`，窗口内可能不一致 | **关闭** | 同第 6 项前提 |
 | 10 | "接管现有保护单"分支不校验方向 | **不考虑** | 触发概率极低 |
+
+### 入场单的可见性与清理规则（v13.5）
+
+入场单（`PM{instanceToken}ENTRY###`）在此之前被 `ProcessOrderUpdate` 第一道门直接丢弃，连状态日志都没有。v13.5 起：
+
+| 订单状态 | 动作 |
+|---|---|
+| `Filled` | 打 `[入场单成交] 名称 \| 已成交/总量 手` |
+| `Rejected` | 打 `[入场单被拒绝] …本次未建仓，已清除待建仓数量` |
+| `Cancelled` 且 `Filled == 0` | 打 `[入场单被撤销] …` |
+| `Initialized` / `Submitted` / `Working` / `PartFilled` | **不打日志**（避免每张单刷 4~5 行） |
+
+清理动作只涉及两个本地字段 `pendingEntryQuantity` / `pendingEntryOrder`，**不创建、不修改、不撤销任何订单**。修掉的缺陷链条是：
+
+> 入场单被拒 → 仓位从未形成 → `ResetManagedCycleState()` 不会执行（三个 flag 全为 false）→ 残留的下单量 3 被下一次建仓读取 → 1 手持仓挂上 Sell 3 的保护单 → 止损触发后净空 2 手。
+
+**边界**：按"市价单全成或全拒"的前提，只有 `Filled == 0` 的终态才清理。部分成交后剩余被撤的情况不处理 —— 此时 bracket 已按下单量建好，剩余量由手数同步收敛。
+
 
 ### 关于第 8 项：TP1 必须完全成交才做 BE（明确的期望行为）
 
@@ -367,4 +388,4 @@ private string QuantitySyncKey(Order order)
 因此不要把这两项当作待修缺陷重新提出，除非症状扩散到正常持仓阶段。
 
 
-_最后更新：2026-12-10，对应 v13.4（按「下单数量」建仓）；新增第 12 节代码审查结论与处置（含 TP1 必须完全成交才做 BE 的明确约定）。_
+_最后更新：2026-12-10，对应 v13.5（入场单终态可见、建仓失败清残留）；第 12 节已按用户决策更新处置结果。_
