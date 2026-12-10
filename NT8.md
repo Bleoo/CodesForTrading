@@ -1,0 +1,296 @@
+# NT8 订单管理笔记（Position Manager AddOn）
+
+本文记录 NinjaTrader 8 账户级订单管理的关键事实：订单归属识别、手动改单的语义、成交回调的时序、`OrderId` 的陷阱与安全边界。
+
+所有结论均以本仓库 `NinjaScript.cs` 的实际运行日志为依据，日志片段来自真实成交（MNQ，PAAPEX / Rithmic 通道）。
+
+> **版本对应**：本文对应代码基线 `14dcdde` + `v13.1`（TP1 第一止盈）。行号为当前版本的近似值，改动后请用方法名检索。
+> 文中凡标注「已回退」的设计，指 2026-12-10 曾被实现、随后按用户要求整体回退的方案，仅作知识保留，**不在当前代码中**。
+
+---
+
+## 0. 当前状态一览（先看这一节）
+
+| 类别 | 项目 | 状态 |
+|---|---|---|
+| 已实现 | 订单归属（订单名主键 + OCO 兜底） | 在用 |
+| 已实现 | 单周期闸门 `bracketIssuedForCurrentPosition` | 在用 |
+| 已实现 | 数量同步（只改数量、显式携带当前确认价） | 在用 |
+| 已实现 | 价格守护 `RunPriceGuard`（4 秒窗口、纠正上限 1 次） | 在用 |
+| 已实现 | TP1 第一止盈（独立订单、不并入 OCO 组） | v13.1 新增 |
+| 已回退 | 成交封闸 `RegisterExitLegFill` / `exitInProgress` | 不在代码中 |
+| 已回退 | 价格护栏 `IsExitPriceSafe`（拒发"提交即成交"的腿） | 不在代码中 |
+| 已回退 | `CreateFreshOcoId()`（补腿强制新建 OCO ID） | 不在代码中 |
+| 已知缺口 | `Filled` 之后仍可能补腿 → 平仓阶段弹窗（见第 8、9 节） | 待定 |
+| 已知可接受 | 平仓时"改 OCO 订单失败"模态弹窗 | 用户已接受 |
+
+---
+
+## 1. 订单归属识别：三层结构
+
+| 层 | 依据 | 实现 | 职责 |
+|---|---|---|---|
+| 主键 | 订单名 `PM{instanceToken}SL` / `PM{instanceToken}TP` / `PM{instanceToken}TP1` | `IsOurOrder()`，约 2857 行 | 承担全部归属判定 |
+| 补偿层 | 本实例提交过的 OCO ID 集合 `ownedOcoIds` | OCO 自愈登记，约 2266 行 | 名字不匹配时的兜底 |
+| 一致性校验 | 方向动作 + 订单类型 | `IsCorrectExitActionForSide()` / `IsCorrectExitOrderForSide()` | 防止同名但语义不符的单被误改 |
+
+`instanceToken` 是服务实例启动时生成的 8 位 GUID 片段（例如 `30ECACD4`），因此不同实例、不同持仓轮次的 SL/TP 名字各不相同，不会误认上一轮的旧单，也不会认到其他实例的订单。
+
+**关键实现细节**：`IsOurOrder()` 对名字匹配的订单直接返回 `true`，OCO 集合只在名字不匹配时生效。也就是说，正常路径下归属判定**完全由订单名决定**，OCO 只是冗余保险。
+
+```csharp
+private bool IsOurOrder(Order order)
+{
+    if (order == null || order.Instrument == null || instrument == null)
+        return false;
+    if (order.Instrument.FullName != instrument.FullName)
+        return false;
+    if (order.Name == stopOrderName || order.Name == targetOrderName || order.Name == tp1OrderName)
+        return true;
+    return !string.IsNullOrEmpty(order.Oco) && ownedOcoIds.Contains(order.Oco);
+}
+```
+
+**TP1 的特殊地位**：TP1 是"本实例的订单"，但**不是"保护腿"**。`IsCorrectExitOrderForSide()` 只认 SL / TP 两种名字，因此 TP1 会被补腿检查、数量同步、价格守护三处全部跳过 —— 这是刻意设计，保证 TP1 不参与原有腿的任何决策（细节见第 10 节）。
+
+**由此带来的一个约束**：任何代码都不得用 `order.Oco == activeOcoId` 之类的比较来筛选"当前保护腿"。一旦某条腿被单独重建、换到新的 OCO 组，幸存腿仍在旧组，按 OCO 过滤就会把它判成"丢失"，进而重复补腿。本仓库当前已无此类过滤，改动时务必保持。
+
+---
+
+## 2. 手动拖价为什么仍能被识别
+
+NinjaTrader 的"拖动止损/止盈线"本质是对**同一张订单**发 `Change`，不是撤销重建。状态序列为 `ChangePending → ChangeSubmitted → Accepted → Working`。
+
+日志证据（同一次持仓中拖动止盈三次）：
+
+```
+21:33:22.902  PM30ECACD4TP | ChangePending   | Qty=1 | Limit=26470     | Id=203919389007
+21:33:23.128  PM30ECACD4TP | Working         | Qty=1 | Limit=26559.25  | Id=203919389007
+21:33:27.530  PM30ECACD4TP | ChangeSubmitted | Qty=1 | Limit=26562.75  | Id=203919389007
+21:33:32.024  PM30ECACD4TP | Working         | Qty=1 | Limit=26566.75  | Id=203919389007
+```
+
+三次改价，**订单名不变、broker 分配的 OrderId 不变，只有价格变**。因此：
+
+- **识别**：靠 `Name`，拖价完全不影响；
+- **价格**：靠 `OrderUpdate` 在确认状态回写"已确认价"（`CaptureConfirmedManagedPrice()`，约 2286 行）。
+
+这一点是整个价格逻辑的基础：正因为价格是会变的属性，才必须把"最后确认价"单独存档。最初的缺陷（把止损从 B 改到 C 后，数量变化时又回到初始价 A）根因就是没有及时更新这份存档，导致"按记忆价重建"取了旧值。
+
+**反例边界**：如果某个通道确实把改单重建成**新订单**（新名字、新 OCO），该单不会被识别为本实例的腿，AddOn 不会接管、修改或撤销它，只会被"同方向已有活动止损单"这条检查看到，从而不再重复补腿。
+
+---
+
+## 3. 成交回调：谁先到，怎么判断"腿被成交"
+
+两个回调都携带成交信息，时效不同：
+
+| 回调 | 事件参数 | 关键字段 | 时效 |
+|---|---|---|---|
+| `Account.OrderUpdate` | `OrderEventArgs` | `Order.OrderState` = `Filled` / `PartFilled`，`Order.Filled`（累计成交量） | 最早，状态落地即触发 |
+| `Account.ExecutionUpdate` | `ExecutionEventArgs` | `Execution.Order`、`Quantity`、`Price`、`ExecutionId` | 稍晚，逐笔成交明细 |
+
+时序证据（一次止盈成交）：
+
+```
+21:33:36.458  [订单状态] PM30ECACD4TP | Filled | Qty=1 Filled=1 ...    ← OrderUpdate
+21:33:36.460  [保护单补腿] ...                                          ← 当时的错误判断
+21:33:36.474  [成交回报] BuyToCover 1 @ 26566.75 | Order=PM30CE...      ← ExecutionUpdate
+```
+
+**成交信号比判断动作早 2 毫秒**。信息一直在手上，问题只在于判断逻辑没有读它。
+
+另一晚的同类事故同样成立：`21:16:02.614 Filled → 21:16:02.616 补腿`。
+
+### 判断"是我们的腿被成交"的三步
+
+1. `IsOurOrder(order)` 判定归属；
+2. `order.Name == stopOrderName || targetOrderName` 区分是哪条腿；
+3. `order.OrderState == Filled`，或 `PartFilled` 且 `order.Filled > 0`，即"这条腿已被成交消耗"。
+
+### 两个必须注意的细节
+
+- **`PartFilled` 时订单仍然活着**。剩余保护量 = `Quantity - Filled`。此时不能简单当作"腿没了"，否则会误补一张多余的保护单。
+- **`Filled` 是终态，订单仍留在 `Account.Orders` 里**。因此任何"扫描账户订单"的代码都必须按状态过滤（现有 `IsActiveOrPendingState()` 已在做），否则会把已成交单当成活动单，导致永远认为"已有保护"而不再补腿。
+
+### 结论
+
+识别"腿被成交"没有技术障碍。缺的只是一条规则：
+
+> **腿是被成交掉的，不是丢失的，所以不该补。**
+
+`EnsureManagedBracketCoverage()` 的判定只看"腿是否处于活动状态"，`Filled` 被当成缺失，所以成交后会立刻补腿 —— 补出来的退出单落在已空仓或正在平仓的账户上，成交即反向开仓。
+
+2026-12-10 曾用"成交封闸 + 价格护栏"两道防线处理该问题，随后整体回退；**当前基线仍是上述原始逻辑**，因此这条风险仍在，见第 8 节 P1。
+
+---
+
+## 4. `OrderId` 不能当身份主键
+
+同一张订单在不同阶段有**两个不同的 Id**，日志可直接看到：
+
+```
+Initialized  Id=a043b2f139954156a16da8b2fb8eed48    ← NT8 本地分配的 Id
+Submitted    Id=203919389007                        ← broker 分配的 Id
+```
+
+因此：
+
+- **身份**：只能用 `Name`（主键）+ `ownedOcoIds`（兜底）；
+- **`OrderId`**：只能用于"同一张单在同一阶段内的尝试计数、日志对账"这类辅助用途。
+
+### 代码中的实际用法（避免误解为自相矛盾）
+
+`QuantitySyncKey()`（约 2556 行）：
+
+```csharp
+private string QuantitySyncKey(Order order)
+{
+    if (order == null)
+        return string.Empty;
+    return string.IsNullOrEmpty(order.OrderId) ? order.Name + "|" + order.Quantity : order.OrderId;
+}
+```
+
+它只用作 `quantitySyncStates` 字典的键（记录尝试次数与限流时间），**不参与归属判定**。这与"`OrderId` 不能当身份主键"并不冲突：身份决定"这张单是不是我的"，键决定"这张单这次改单试了几次"，两者是不同的问题。
+
+### 已知副作用（可接受，但要知道）
+
+`Initialized → Submitted` 时 `OrderId` 发生变化，计数状态会换键，`Attempts` 归零。也就是说，`MaxQuantitySyncAttemptsPerTarget = 3` 在一次状态跃迁后可能被重置一次，极端情况下总尝试次数接近 6 次。
+
+- 影响：仅节流精度，不影响归属判定与安全性；
+- 若需要严格限流：把键改为与阶段无关的稳定值，例如 `Name + "|" + Quantity`，或同时保留 `Name` 作为前缀。
+
+---
+
+## 5. 安全边界（有意为之，不要"优化"掉）
+
+1. **不接管手动单**：你在图表上手动撤掉自动止损、再自己挂一张，那张单的名字是 NT8 自动生成的（如 `Stop1`），不会被识别为本实例的腿，AddOn 不修改、不撤销它。
+2. **同名但语义不符不认**：多头只认 `Sell`，空头只认 `BuyToCover`；止损腿必须是 `StopMarket` / `StopLimit`，止盈腿必须是 `Limit`。
+3. **只撤自己创建的**：`CancelAllOwnedBracketOrders()`（约 2798 行）只处理 `IsOurOrder` 为真的订单。
+4. **唯一例外**：`Flat All` 调用 `Account.CancelAllOrders(Instrument)`，会撤销该账户该合约的**全部**活动订单，包括手动限价单与其他策略订单。这是产品设计选择，需在操作前明确知晓。
+5. **不保证零延迟保护**：所有创建、改单、撤单都需要账户连接、经纪商与交易所确认；拒单或连接故障必须以日志与 Orders 标签为准。
+
+---
+
+## 6. 代码位置速查（对应 v13.1）
+
+| 方法 | 近似行号 | 职责 |
+|---|---|---|
+| `Log` | 1799 | 面板日志 + Output 输出 |
+| `AllowOrderOperation` | 1840 | 全局限流（60 秒 20 次） |
+| `ProcessPositionSnapshot` | 2046 | 持仓快照总入口；周期切换、数量同步、补腿调度 |
+| `ProcessOrderUpdate` | 2186 | 订单事件入口；OCO 自愈登记、价格守护、价格捕获、持仓复核 |
+| `CaptureConfirmedManagedPrice` | 2286 | 记录经纪商确认后的工作价（记忆价） |
+| `RunPriceGuard` | 2329 | 价格守护：改单后工作价偏离已确认价则纠正一次 |
+| `SynchronizeOwnedBracketQuantity` | 2394 | 只改数量，显式携带当前确认价 |
+| `SynchronizeTp1Quantity` | 2464 | TP1 数量只向下收敛（不得超过持仓） |
+| `QuantitySyncKey` | 2556 | 尝试计数键（`OrderId`） |
+| `EnsureManagedBracketCoverage` | 2604 | 保护腿覆盖检查与补腿 |
+| `CancelAllOwnedBracketOrders` | 2798 | 只撤本实例订单（含 TP1） |
+| `HasActiveOurExitLegs` | 2827 | 是否仍有本实例活动订单 |
+| `IsOurOrder` | 2857 | 归属判定（订单名主键） |
+| `ResetManagedCycleState` | 3174 | 周期重置 |
+| `FinalizeManagedPositionFlat` | 3202 | 空仓确认后的收尾 |
+| `TryCreatePendingBracket` | 3214 | 待建 bracket 调度 |
+| `CreateInitialBracketOrders` | 3267 | 新持仓周期建立初始 SL/TP（+ TP1） |
+| `HandleFlatAllFilled` | 3447 | Flat All 成交后的全撤流程 |
+
+---
+
+## 7. 防护现状：价格守护在，封闸与护栏已回退
+
+### 7.1 价格守护（在用）
+
+`RunPriceGuard()` 处理的是"改单被经纪商按旧价重建"这类问题：数量同步或 Move to BE 之前，`SnapshotExpectedPricesForGuard()` 冻结两条腿的**实盘工作价**作为期望值；改单后 `PriceGuardWindowSeconds = 4` 秒内，若某条腿的工作价偏离期望值，立即 `Change` 纠正，纠正上限 `MaxPriceGuardCorrections = 1`（避免与用户手动改价互斗）。
+
+要点：期望值一律取**实盘工作价**，绝不取可能落后的记忆价，否则会把你刚手动改的价"纠正"回旧价。
+
+### 7.2 成交封闸（已回退，设计保留）
+
+`RegisterExitLegFill()` 曾在 `ProcessOrderUpdate` 中、任何持仓读取之前执行：该单是本实例 SL/TP 腿且 `Filled >= latestQuantity` 时置 `exitInProgress`，禁止补腿 / 数量同步 / 新建 bracket，并按成交量推算剩余仓位为 0 时立即撤残余腿。封闸寿命 `ExitGateMaxSeconds = 2` 秒，超时未确认空仓则解除。
+
+结论有效、代码已移除。若要重新引入，注意 `PartFilled` 且仍有剩余仓位时不要封闸，否则后续加仓不再同步保护数量。
+
+### 7.3 价格护栏（已回退，设计保留）
+
+`IsExitPriceSafe()` 曾拦截"提交即可成交"的退出单：
+
+| 方向 | 腿 | 安全条件 |
+|---|---|---|
+| 多头 | 退出 Limit（止盈） | 价格 **严格高于** Bid |
+| 多头 | 退出 Stop（止损） | 价格 **严格低于** Bid |
+| 空头 | 退出 Limit（止盈） | 价格 **严格低于** Ask |
+| 空头 | 退出 Stop（止损） | 价格 **严格高于** Ask |
+
+无有效 Bid/Ask 时放行（否则行情订阅异常会导致完全无法建立保护）。当前仅 TP1 保留了同类内联检查（见第 10 节），SL/TP 无此护栏。
+
+---
+
+## 8. 已知缺口
+
+| 级别 | 缺口 | 说明 |
+|---|---|---|
+| **P1** | `Filled` 之后仍可能补腿 | 封闸回退后，`EnsureManagedBracketCoverage` 只看"腿上有没有活动订单"，`Filled` 被当成丢失。平仓阶段读到滞后持仓时，补出的退出单会落在空仓/正在平仓的账户上。**这是"平仓时弹窗"的最可能来源，见第 9 节。** |
+| **P1** | 补腿复用 OCO ID | `EnsureManagedBracketCoverage` 中 `string repairOco = activeOcoId;`：只在"两条腿都缺"时才新建 `_R_` ID，只补一条腿时复用旧 ID。PAAPEX / Rithmic 禁止复用已提交过的 OCO ID，复用会在提交阶段被拒并弹模态错误框。`CreateFreshOcoId()` 曾修复此点，已随回退移除。 |
+| P2 | 单腿补建后 OCO 分组断裂 | 新腿用新 OCO、幸存腿在旧组，失去"一腿成交自动撤兄弟腿"的交易所级保护，只能靠空仓确认后统一撤单补偿（约 500 ms 空窗）。 |
+| P2 | `activeOcoId` 是只写字段 | 全文件仅赋值（2269 / 2747 / 3368 等）、无实际读取用途，建议降级为诊断字段或删除。 |
+| P3 | 无 Bid/Ask 时无兜底 | 行情未就绪时 `lastBid` / `lastAsk` 为 0，任何依赖它们的判断都会失效。 |
+
+---
+
+## 9. 已知可接受问题：平仓时的"改 OCO 订单失败"弹窗
+
+**用户判定（2026-12-10）**：可以接受。理由是在交易（开仓、持仓、改价、减仓）过程中订单逻辑没有出现重大错误，异常只集中在平仓这一收尾环节。
+
+| 项 | 内容 |
+|---|---|
+| 现象 | NT8 弹出模态错误框，内容与"改单 / OCO"失败相关，出现在平仓前后 |
+| 类别 | 第 11 节表中的 **B 类**：经纪商/NT8 对改单或提交请求的拒绝，走事件通道，`try/catch` 拦不到 |
+| 最可能成因（推断，未最终确认） | 平仓阶段 `Filled` 被判定为"腿丢失" → 触发补腿 → 补腿复用 `activeOcoId`（第 8 节 P1 两项叠加）→ 通道拒单 → 弹窗 |
+| 如何验证该推断 | 看弹窗前是否紧邻 `[保护单补腿]` 与 `[订单状态] … | Rejected |`；若两者同时出现，基本可确认 |
+| 影响面 | 仅收尾阶段的相关请求被拒；仓位已平或正在平，不产生错误持仓。**若弹窗出现在正常持仓阶段（非平仓），需重新评估** |
+| 可选修复方向（未实施） | ① 平仓阶段禁止补腿（即封闸）；② 补腿强制新建 OCO ID；③ 二者都做，弹窗应消失 |
+
+> 结论：这是**已知且可接受**的噪音，不是订单逻辑错误。但它是第 8 节两项 P1 的症状，治症状不等于治病因 —— 真正需要解决的是"平仓阶段为什么会想到要补腿"。
+
+---
+
+## 10. v13.1 新增：TP1 第一止盈
+
+**定位**：可选的第一个止盈位，只填价格，数量自动推算。目的是在主止盈之前先减掉一半仓位，而不影响原有的 SL / TP 逻辑。
+
+| 项 | 设计 |
+|---|---|
+| 订单名 | `PM{instanceToken}TP1` |
+| 创建时机 | 只在 `CreateInitialBracketOrders()`（建仓那一拍）提交一次，之后不补单、不改价 |
+| 数量 | `(开仓数量 + 1) / 2` 整数除法 = 向上取整（3→2、4→2、1→1） |
+| OCO | **留空**。与 SL/TP 不同组：TP1 成交不连带撤 SL/TP，SL/TP 成交也不连带撤 TP1 |
+| 未填价格 | 价格为 0 或留空 → 不下 TP1 单 |
+| 输入框清空 | 市价单提交成功后 `tp1InputResetToken++`，UI 比对快照后把输入框置 0 |
+| 是否参与腿逻辑 | **否**。`IsCorrectExitOrderForSide()` 不认 TP1，补腿 / 数量同步 / 价格守护三处全部跳过它 |
+| 数量收敛 | `SynchronizeTp1Quantity()`：持仓减少到小于 TP1 数量时把 TP1 改小，避免多卖出手数造成反向开仓（只向下收敛） |
+
+**三条硬约束（写在代码里的拒绝条件）**：
+
+1. TP1 必须比自动止盈更靠近开仓价（Long: TP1 < TP；Short: TP1 > TP）。否则止盈先成交后，遗留的 TP1 会变成反向开仓单 —— 因为它不在 OCO 组里，不会被自动撤销。
+2. 价格不得落在可立即成交一侧（Long: 高于当前 Bid；Short: 低于当前 Ask）。
+3. 已有持仓时（加仓 / 反向）不记录 TP1，只有在"从空仓开新仓"时生效。
+
+**为什么 TP1 敢不用 OCO**：TP1 在 TP 内侧，价格必须先穿过 TP1 才可能触及 TP，所以正常情况下 TP 成交时 TP1 早已成交；万一跳空穿过，靠空仓确认后的 `CancelAllOwnedBracketOrders()`（`IsOurOrder` 已包含 TP1）兜底撤单。
+
+---
+
+## 11. 弹窗排查速查
+
+| 现象 | 类别 | 判据 | 处理方向 |
+|---|---|---|---|
+| 反复弹出、关不掉 | A：代码异常逃逸 | 日志有 `[后台处理异常]` / `[看门狗异常]` / `[调度失败]` | 修那个抛异常的代码路径；入口处 try/catch 兜底 |
+| 单次弹出，内容是经纪商理由 | B：订单被拒 | 日志有 `[订单状态] … | Rejected |`，且用新 broker Id 异步回来 | 修"为什么会发出这张会被拒的单"，catch 拦不到它 |
+| 弹窗但日志无异常也无拒单 | 平台/连接层 | 无对应日志 | 检查连接、行情源；代码无法拦截 |
+
+**注意**：B 类拒单发生在事件通道而非异常通道，`try/catch` 完全拦不到，只能从"不发出该发的单"入手。
+
+---
+
+_最后更新：2026-12-10，对应 v13.1（TP1）；同步记录"平仓时改 OCO 失败弹窗"为已知可接受问题，并修正已回退设计的描述。_

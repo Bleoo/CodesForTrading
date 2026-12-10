@@ -17,7 +17,7 @@ using NinjaTrader.Gui.Tools;
 using NinjaTrader.NinjaScript;
 #endregion
 
-// Position Manager AddOn  ---  v13
+// Position Manager AddOn  ---  v13.1
 //
 // 设计原则（与 PositionSyncAndBE 一致，并把"保护"做到底）：
 //   A. 只有"从确认空仓 -> 新开仓"才计算一次初始 SL/TP。同一个持仓周期内，
@@ -31,6 +31,18 @@ using NinjaTrader.NinjaScript;
 //   E. 任何入口异常都被吞掉并写入日志，不会逃逸到 NinjaTrader 顶层触发错误弹窗。
 //   F. 本实例只认自己的订单名（含实例 token），不修改、不撤销手动单与其他策略单。
 //
+// v13.1 相对 v13 的改动（TP1 第一止盈 + 版本号机制）：
+//   1. 版本号改为「主.次」格式：BuildTag = "v13.1"。此后每次修改递增次版本，
+//      面板标题、启动日志、设置文件头三处同步变化，编译后即可确认加载的是最新构建。
+//   2. Order Ticket 新增 TP1 Price 输入框（位于 Quantity 下方）：只填价格，
+//      数量自动取 ceil(开仓数量 / 2) 并实时显示，无需输入。
+//   3. TP1 用独立订单提交（OCO 留空），与常规 SL/TP 不同组：TP1 成交不会连带
+//      撤销 SL/TP；常规 SL/TP 的建单、数量同步、补腿逻辑完全不受影响。
+//   4. TP1 只在建仓时提交一次（建初始 bracket 时），不补单、不改价；未填价格或填 0
+//      则不下单。下单成功后 UI 自动清空 TP1 输入框。
+//   5. 安全约束：TP1 必须比自动止盈更靠近开仓价（Long: TP1 < TP；Short: TP1 > TP），
+//      否则拒发；持仓减少时 TP1 数量只向下收敛，避免成交后把手数打到反向。
+//
 // v13 相对上一版的改动：
 //   1. 删除面板上的 AUTO ORDER SAFETY（开关 + Resume 按钮）。手数同步恒定开启。
 //   2. 新增 bracketIssuedForCurrentPosition 闸门：一个持仓周期只允许创建一次初始
@@ -42,7 +54,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 {
     public class PositionManagerAddOn : AddOnBase
     {
-        public const string BuildTag = "v13";
+        public const string BuildTag = "v13.1";
 
         public static PositionManagerService Manager { get; private set; }
 
@@ -162,6 +174,10 @@ namespace NinjaTrader.NinjaScript.AddOns
         private NumericStepper targetRiskInput;
         private NumericStepper beOffsetInput;
         private QuantityUpDown quantitySelector;
+        private NumericStepper tp1PriceInput;
+        private TextBlock tp1QtyText;
+        private DispatcherTimer tp1QtyTimer;
+        private int lastTp1ResetToken;
         private TextBlock monitorStatusText;
         private TextBlock positionText;
         private TextBlock bracketText;
@@ -309,6 +325,46 @@ namespace NinjaTrader.NinjaScript.AddOns
             quantityGrid.Children.Add(quantityLabel);
             quantityGrid.Children.Add(quantitySelector);
             root.Children.Add(quantityGrid);
+
+            // ===== TP1（第一止盈）=====
+            // 只填价格；数量由开仓数量推算（/2 向上取整），实时显示，无需输入。
+            Grid tp1Grid = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+            tp1Grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            tp1Grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2, GridUnitType.Star) });
+
+            TextBlock tp1Label = MakeLabel("TP1 Price");
+            tp1Label.VerticalAlignment = VerticalAlignment.Center;
+            tp1Label.ToolTip = "第一止盈价格（可选）。留空或填 0 表示本次开仓不下 TP1 单。";
+            Grid.SetColumn(tp1Label, 0);
+            tp1Grid.Children.Add(tp1Label);
+
+            Grid tp1ValueGrid = new Grid();
+            tp1ValueGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(110) });
+            tp1ValueGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            tp1PriceInput = new NumericStepper(0, 0, 1000000, 0.25, false);
+            tp1PriceInput.Width = 110;
+            tp1PriceInput.HorizontalAlignment = HorizontalAlignment.Left;
+            tp1PriceInput.ToolTip = "只填价格。数量自动 = 开仓数量 / 2 向上取整（如 3 -> 2）。";
+            Grid.SetColumn(tp1PriceInput, 0);
+            tp1ValueGrid.Children.Add(tp1PriceInput);
+
+            tp1QtyText = MakeValueText("Qty: --", 11, FontWeights.Normal);
+            tp1QtyText.Foreground = Brushes.Gray;
+            tp1QtyText.VerticalAlignment = VerticalAlignment.Center;
+            tp1QtyText.Margin = new Thickness(6, 0, 0, 0);
+            Grid.SetColumn(tp1QtyText, 1);
+            tp1ValueGrid.Children.Add(tp1QtyText);
+
+            Grid.SetColumn(tp1ValueGrid, 1);
+            tp1Grid.Children.Add(tp1ValueGrid);
+            root.Children.Add(tp1Grid);
+
+            // 数量预览需要跟随 Quantity 的即时变化，用轻量计时器刷新（250ms，不干扰输入）。
+            tp1QtyTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+            tp1QtyTimer.Tick += (s, e) => RefreshTp1QuantityPreview();
+            tp1QtyTimer.Start();
+            RefreshTp1QuantityPreview();
 
             Grid entryGrid = new Grid { Margin = new Thickness(0, 0, 0, 12) };
             entryGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -649,11 +705,41 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (manager == null)
                 return;
 
+            // TP1 价格：0 或留空表示本次开仓不下 TP1 单。
+            double tp1Price = 0;
+            if (tp1PriceInput != null && !tp1PriceInput.TryGetValue(out tp1Price))
+            {
+                tp1Price = 0;
+                if (!string.IsNullOrWhiteSpace(tp1PriceInput.Text))
+                    LogLocal("[UI] TP1 Price 不是有效价格，本次按「不下 TP1 单」处理。");
+            }
+
             string message;
-            if (!manager.SubmitMarketEntry(buy, quantity, out message))
+            if (!manager.SubmitMarketEntry(buy, quantity, tp1Price, out message))
                 LogLocal("[下单未提交] " + message);
             else
                 LogLocal("[市价单] " + message);
+        }
+
+        // TP1 数量预览：= 开仓数量 / 2 向上取整（3 -> 2，4 -> 2，1 -> 1）。
+        private void RefreshTp1QuantityPreview()
+        {
+            if (tp1QtyText == null)
+                return;
+
+            try
+            {
+                int quantity = quantitySelector == null ? 0 : quantitySelector.Value;
+                int tp1Quantity = quantity <= 0 ? 0 : (quantity + 1) / 2;
+                string text = tp1Quantity <= 0
+                    ? "Qty: --"
+                    : string.Format("Qty: {0}  ({1} / 2，向上取整)", tp1Quantity, quantity);
+                if (tp1QtyText.Text != text)
+                    tp1QtyText.Text = text;
+            }
+            catch
+            {
+            }
         }
 
         private void OnBEClick(object sender, RoutedEventArgs e)
@@ -700,6 +786,13 @@ namespace NinjaTrader.NinjaScript.AddOns
         {
             if (snapshot == null || cleanedUp)
                 return;
+
+            // 下单成功后服务端会推进该计数，UI 据此清空 TP1 价格输入框（只清一次）。
+            if (tp1PriceInput != null && snapshot.Tp1InputResetToken != lastTp1ResetToken)
+            {
+                lastTp1ResetToken = snapshot.Tp1InputResetToken;
+                tp1PriceInput.Text = "0";
+            }
 
             monitorStatusText.Text = snapshot.MonitorStatus;
             positionText.Text = snapshot.PositionText;
@@ -826,6 +919,18 @@ namespace NinjaTrader.NinjaScript.AddOns
         {
             cleanedUp = true;
             Loaded -= OnTabLoaded;
+
+            if (tp1QtyTimer != null)
+            {
+                try
+                {
+                    tp1QtyTimer.Stop();
+                }
+                catch
+                {
+                }
+                tp1QtyTimer = null;
+            }
 
             PositionManagerService manager = PositionManagerAddOn.Manager;
             if (manager != null)
@@ -1125,6 +1230,8 @@ namespace NinjaTrader.NinjaScript.AddOns
         public int BreakevenOffsetTicks { get; set; }
         public string ActiveAccountName { get; set; }
         public string ActiveInstrumentName { get; set; }
+        // 每次市价单成功提交后递增，UI 据此清空 TP1 价格输入框。
+        public int Tp1InputResetToken { get; set; }
     }
 
     public class PositionManagerService : IDisposable
@@ -1169,6 +1276,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         private string instanceToken;
         private string stopOrderName;
         private string targetOrderName;
+        private string tp1OrderName;
         private string activeOcoId;
         private int ticketSequence;
 
@@ -1179,6 +1287,12 @@ namespace NinjaTrader.NinjaScript.AddOns
         private double managedStopPrice;
         private double managedTargetPrice;
 
+        // ===== TP1（第一止盈）=====
+        // 只填价格，数量 = ceil(开仓数量 / 2)。一次建仓只用一次，用后清零。
+        private double pendingTp1Price;
+        // 市价单成功提交后 +1；UI 比对到变化就清空 TP1 价格输入框。
+        private int tp1InputResetToken;
+
         // ===== 价格守护 =====
         private double expectedStopPrice;
         private double expectedTargetPrice;
@@ -1187,6 +1301,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         private Order activeStopOrder;
         private Order activeTargetOrder;
+        private Order activeTp1Order;
         private DateTime flatObservedSince = DateTime.MinValue;
         private DateTime lastBracketRepairAttempt = DateTime.MinValue;
         private DateTime pendingBracketWaitStartedUtc = DateTime.MinValue;
@@ -1240,6 +1355,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             instanceToken = Guid.NewGuid().ToString("N").Substring(0, 8).ToUpperInvariant();
             stopOrderName = "PM" + instanceToken + "SL";
             targetOrderName = "PM" + instanceToken + "TP";
+            tp1OrderName = "PM" + instanceToken + "TP1";
 
             // 启动时载入上次保存的风险参数（Stop Loss $ / Take Profit $ / BE offset）。
             LoadSettings();
@@ -1299,6 +1415,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 instanceToken = Guid.NewGuid().ToString("N").Substring(0, 8).ToUpperInvariant();
                 stopOrderName = "PM" + instanceToken + "SL";
                 targetOrderName = "PM" + instanceToken + "TP";
+                tp1OrderName = "PM" + instanceToken + "TP1";
                 ticketSequence = 0;
                 latestSide = MarketPosition.Flat;
                 latestQuantity = 0;
@@ -1357,7 +1474,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             return true;
         }
 
-        public bool SubmitMarketEntry(bool buy, int quantity, out string message)
+        public bool SubmitMarketEntry(bool buy, int quantity, double tp1Price, out string message)
         {
             message = string.Empty;
             if (!configured || account == null || instrument == null)
@@ -1381,6 +1498,25 @@ namespace NinjaTrader.NinjaScript.AddOns
             double averagePrice;
             ReadPosition(account, instrument, out side, out currentQuantity, out averagePrice);
 
+            // TP1 只在建仓（从空仓开新仓）时使用；已有持仓属于加仓，不建新 bracket，TP1 忽略。
+            double normalizedTp1 = 0;
+            if (tp1Price > 0)
+            {
+                if (currentQuantity > 0)
+                {
+                    Log("[TP1 忽略] 当前已有持仓（非建仓），TP1 只在建仓时提交，本次不记录。");
+                }
+                else if (!IsValidPrice(tp1Price))
+                {
+                    message = "TP1 价格无效。";
+                    return false;
+                }
+                else
+                {
+                    normalizedTp1 = RoundToTick(tp1Price);
+                }
+            }
+
             OrderAction action;
             if (buy)
                 action = side == MarketPosition.Short ? OrderAction.BuyToCover : OrderAction.Buy;
@@ -1395,14 +1531,25 @@ namespace NinjaTrader.NinjaScript.AddOns
                 if (order == null)
                     throw new InvalidOperationException("CreateOrder 返回 null。");
 
+                pendingTp1Price = normalizedTp1;
                 account.Submit(new Order[] { order });
-                message = string.Format("已提交 {0} Market x {1}，账户={2}，合约={3}，名称={4}。等待成交回报后自动建立/同步 SL/TP。",
-                    action, quantity, account.Name, instrument.FullName, orderName);
+
+                // 下单成功：推进计数，UI 据此清空 TP1 价格输入框。
+                tp1InputResetToken++;
+                PublishSnapshot();
+
+                if (normalizedTp1 > 0)
+                    message = string.Format("已提交 {0} Market x {1}，账户={2}，合约={3}，名称={4}；TP1 价格={5}，数量={6}（开仓成交后随 bracket 一起提交）。",
+                        action, quantity, account.Name, instrument.FullName, orderName, normalizedTp1, (quantity + 1) / 2);
+                else
+                    message = string.Format("已提交 {0} Market x {1}，账户={2}，合约={3}，名称={4}。等待成交回报后自动建立/同步 SL/TP。",
+                        action, quantity, account.Name, instrument.FullName, orderName);
                 Log("[Order Ticket] " + message);
                 return true;
             }
             catch (Exception ex)
             {
+                pendingTp1Price = 0;
                 message = "市价单提交失败：" + ex.Message;
                 Log("[Order Ticket 错误] " + message);
                 return false;
@@ -1639,6 +1786,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             snapshot.BreakevenOffsetTicks = breakevenOffsetTicks;
             snapshot.ActiveAccountName = account == null ? string.Empty : account.Name;
             snapshot.ActiveInstrumentName = instrument == null ? string.Empty : instrument.FullName;
+            snapshot.Tp1InputResetToken = tp1InputResetToken;
             return snapshot;
         }
 
@@ -1985,6 +2133,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 // 同方向的数量变化：只同步数量，价格完全不动。
                 lastObservedSide = side;
                 SynchronizeOwnedBracketQuantity(side, quantity);
+                SynchronizeTp1Quantity(side, quantity);
                 EnsureManagedBracketCoverage(side, quantity, "position quantity update");
                 PublishSnapshot();
                 return;
@@ -2124,6 +2273,12 @@ namespace NinjaTrader.NinjaScript.AddOns
                 if (activeTargetOrder == null || activeTargetOrder == order ||
                     IsTerminalState(activeTargetOrder.OrderState) || IsActiveOrPendingState(order.OrderState))
                     activeTargetOrder = order;
+            }
+            else if (order.Name == tp1OrderName)
+            {
+                if (activeTp1Order == null || activeTp1Order == order ||
+                    IsTerminalState(activeTp1Order.OrderState) || IsActiveOrPendingState(order.OrderState))
+                    activeTp1Order = order;
             }
         }
 
@@ -2301,6 +2456,54 @@ namespace NinjaTrader.NinjaScript.AddOns
                 {
                     Log(string.Format("[数量改单失败] {0} | 目标数量={1} | {2}", order.Name, desiredTotalQuantity, ex.Message));
                 }
+            }
+        }
+
+        // TP1 数量只向下收敛：TP1 绝不允许大于当前持仓，否则成交时会把手数打到反向。
+        // 这条与常规 SL/TP 的数量同步相互独立，互不影响。
+        private void SynchronizeTp1Quantity(MarketPosition side, int positionQuantity)
+        {
+            if (!isManagingPosition || account == null || instrument == null || positionQuantity <= 0)
+                return;
+
+            Order tp1 = null;
+            foreach (Order order in GetAccountOrdersSnapshot())
+            {
+                if (order.Name != tp1OrderName || !IsActiveOrPendingState(order.OrderState))
+                    continue;
+                tp1 = order;
+                break;
+            }
+
+            if (tp1 == null)
+                return;
+
+            activeTp1Order = tp1;
+
+            if (!IsChangeableState(tp1.OrderState) || !IsCorrectExitActionForSide(tp1, side))
+                return;
+
+            int desiredTotalQuantity = tp1.Filled + positionQuantity;
+            if (tp1.Quantity <= desiredTotalQuantity)
+                return;
+
+            if (!AllowOrderOperation())
+            {
+                Log("[TP1 收敛跳过] 自动订单操作频率过高，本次未改单；TP1 数量仍大于持仓，请人工核对。");
+                return;
+            }
+
+            try
+            {
+                tp1.QuantityChanged = desiredTotalQuantity;
+                tp1.LimitPriceChanged = RoundToTick(tp1.LimitPrice);
+                account.Change(new Order[] { tp1 });
+                Log(string.Format("[TP1 数量收敛] 持仓={0}，TP1 数量 {1} -> {2}（TP1 不得超过持仓）。",
+                    positionQuantity, tp1.Quantity, desiredTotalQuantity));
+            }
+            catch (Exception ex)
+            {
+                Log("[TP1 数量收敛失败] " + ex.Message);
             }
         }
 
@@ -2657,7 +2860,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 return false;
             if (order.Instrument.FullName != instrument.FullName)
                 return false;
-            if (order.Name == stopOrderName || order.Name == targetOrderName)
+            if (order.Name == stopOrderName || order.Name == targetOrderName || order.Name == tp1OrderName)
                 return true;
             return !string.IsNullOrEmpty(order.Oco) && ownedOcoIds.Contains(order.Oco);
         }
@@ -2741,6 +2944,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             // 已 Cancelled / Filled / Rejected 的历史订单不再显示，避免把多轮持仓的旧单混在一起。
             string stopText = null;
             string targetText = null;
+            string tp1Text = null;
 
             foreach (Order order in GetAccountOrdersSnapshot())
             {
@@ -2751,9 +2955,11 @@ namespace NinjaTrader.NinjaScript.AddOns
                     stopText = string.Format("SL {0} | Qty {1} | {2}", order.OrderState, order.Quantity, order.StopPrice);
                 else if (order.Name == targetOrderName && targetText == null)
                     targetText = string.Format("TP {0} | Qty {1} | {2}", order.OrderState, order.Quantity, order.LimitPrice);
+                else if (order.Name == tp1OrderName && tp1Text == null)
+                    tp1Text = string.Format("TP1 {0} | Qty {1} | {2}", order.OrderState, order.Quantity, order.LimitPrice);
             }
 
-            if (stopText == null && targetText == null)
+            if (stopText == null && targetText == null && tp1Text == null)
                 return "No active SL/TP right now. Check the Orders tab.";
 
             List<string> parts = new List<string>();
@@ -2761,6 +2967,8 @@ namespace NinjaTrader.NinjaScript.AddOns
                 parts.Add(stopText);
             if (targetText != null)
                 parts.Add(targetText);
+            if (tp1Text != null)
+                parts.Add(tp1Text);
             return string.Join("\n", parts.ToArray());
         }
 
@@ -2970,6 +3178,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             activeOcoId = null;
             activeStopOrder = null;
             activeTargetOrder = null;
+            activeTp1Order = null;
             managedStopPrice = 0;
             managedTargetPrice = 0;
             expectedStopPrice = 0;
@@ -3021,6 +3230,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             {
                 pendingBracketCreation = false;
                 SynchronizeOwnedBracketQuantity(side, quantity);
+                SynchronizeTp1Quantity(side, quantity);
                 EnsureManagedBracketCoverage(side, quantity, "pending-cycle reconciliation");
                 return;
             }
@@ -3059,6 +3269,11 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (account == null || instrument == null || side == MarketPosition.Flat || quantity <= 0)
                 return;
 
+            // TP1 只在建仓这一拍生效一次：先取出并清零，避免后续周期复用旧价格。
+            double tp1Price = pendingTp1Price;
+            int tp1Quantity = (quantity + 1) / 2;
+            pendingTp1Price = 0;
+
             if (HasActiveOurExitLegs())
             {
                 pendingBracketCreation = false;
@@ -3082,6 +3297,8 @@ namespace NinjaTrader.NinjaScript.AddOns
                 }
 
                 Log("[保护单创建跳过] 检测到本实例仍有活动保护单，改为接管现有保护单（沿用其当前价格），不重复提交。");
+                if (tp1Price > 0)
+                    Log("[TP1 未提交] 本周期改为接管现有保护单，不再新建 TP1；如需 TP1 请在 Orders 标签手动下单。");
                 return;
             }
 
@@ -3107,10 +3324,51 @@ namespace NinjaTrader.NinjaScript.AddOns
                 if (stop == null || target == null)
                     throw new InvalidOperationException("CreateOrder 未能创建完整的止损/止盈订单对。");
 
+                // ===== TP1（第一止盈）=====
+                // 独立订单，OCO 留空：与常规 SL/TP 不同组。TP1 成交不会连带撤销 SL/TP，
+                // SL/TP 成交也不会连带撤销 TP1；两者的建单、数量同步、补腿逻辑完全不受影响。
+                Order tp1 = null;
+                if (tp1Price > 0 && tp1Quantity > 0)
+                {
+                    // 价格护栏：TP1 不得落在"提交即可成交"的一侧，否则一挂出去就会把仓位平掉。
+                    bool tp1Safe = true;
+                    string tp1GuardReason = string.Empty;
+                    if (side == MarketPosition.Long && IsValidPrice(lastBid) && tp1Price <= lastBid)
+                    {
+                        tp1Safe = false;
+                        tp1GuardReason = string.Format("TP1={0} 不高于当前买价 {1}，提交即成交，不属于第一止盈位", tp1Price, lastBid);
+                    }
+                    else if (side == MarketPosition.Short && IsValidPrice(lastAsk) && tp1Price >= lastAsk)
+                    {
+                        tp1Safe = false;
+                        tp1GuardReason = string.Format("TP1={0} 不低于当前卖价 {1}，提交即成交，不属于第一止盈位", tp1Price, lastAsk);
+                    }
+
+                    bool tp1CloserThanTarget = side == MarketPosition.Long ? tp1Price < targetPrice : tp1Price > targetPrice;
+
+                    if (!tp1Safe)
+                    {
+                        Log("[TP1 未提交] " + tp1GuardReason + "。本次只创建常规 SL/TP。");
+                    }
+                    else if (!tp1CloserThanTarget)
+                    {
+                        Log(string.Format("[TP1 未提交] TP1={0} 必须比自动止盈 {1} 更靠近开仓价（Long: TP1 < TP；Short: TP1 > TP）。"
+                            + "否则止盈先成交后，遗留的 TP1 会变成反向开仓单。", tp1Price, targetPrice));
+                    }
+                    else
+                    {
+                        tp1 = account.CreateOrder(instrument, exitAction, OrderType.Limit, OrderEntry.Automated,
+                            TimeInForce.Day, tp1Quantity, tp1Price, 0, string.Empty, tp1OrderName, Core.Globals.MaxDate, null);
+                        if (tp1 == null)
+                            Log("[TP1 未提交] CreateOrder 返回 null，本次只创建常规 SL/TP。");
+                    }
+                }
+
                 ownedOcoIds.Add(oco);
                 activeOcoId = oco;
                 activeStopOrder = stop;
                 activeTargetOrder = target;
+                activeTp1Order = tp1;
                 managedStopPrice = stopPrice;
                 managedTargetPrice = targetPrice;
                 expectedStopPrice = stopPrice;
@@ -3124,7 +3382,14 @@ namespace NinjaTrader.NinjaScript.AddOns
                 otherTargetHandledLogged = false;
                 quantitySyncStates.Clear();
 
-                account.Submit(new Order[] { stop, target });
+                List<Order> bracketBatch = new List<Order> { stop, target };
+                if (tp1 != null)
+                    bracketBatch.Add(tp1);
+                account.Submit(bracketBatch.ToArray());
+
+                if (tp1 != null)
+                    Log(string.Format("[TP1 已提交] 价格={0} | 数量={1}（= {2} / 2 向上取整）| 独立订单，不并入 SL/TP 的 OCO 组。",
+                        tp1Price, tp1Quantity, quantity));
 
                 Log(string.Format("[初始 Bracket 已提交/新周期] OCO={0} | {1} x {2} | SL={3} ({4} ticks / {5:F2}) | TP={6} ({7} ticks / {8:F2})。此后本周期不再按均价重算保护价。",
                     oco, side, quantity, stopPrice, stopTicks, stopLossRiskAmount,
