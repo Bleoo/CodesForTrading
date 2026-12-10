@@ -4,7 +4,7 @@
 
 所有结论均以本仓库 `NinjaScript.cs` 的实际运行日志为依据，日志片段来自真实成交（MNQ，PAAPEX / Rithmic 通道）。
 
-> **版本对应**：本文对应代码基线 `14dcdde` + `v13.2`（TP1 第一止盈、TP1 成交后自动保本）。行号为当前版本的近似值，改动后请用方法名检索。
+> **版本对应**：本文对应代码基线 `14dcdde` + `v13.3`（TP1 第一止盈、TP1 成交后自动保本、Move to BE 按字面执行）。行号为当前版本的近似值，改动后请用方法名检索。
 > 文中凡标注「已回退」的设计，指 2026-12-10 曾被实现、随后按用户要求整体回退的方案，仅作知识保留，**不在当前代码中**。
 
 ---
@@ -19,6 +19,8 @@
 | 已实现 | 价格守护 `RunPriceGuard`（4 秒窗口、纠正上限 1 次） | 在用 |
 | 已实现 | TP1 第一止盈（独立订单、不并入 OCO 组） | v13.1 新增 |
 | 已实现 | TP1 成交后自动保本（延迟 600 ms，复用 Move to BE） | v13.2 新增 |
+| 已实现 | TP1 允许挂在自动止盈外侧；SL/TP 成交即撤 TP1 | v13.3 调整 |
+| 已实现 | Move to BE 按字面执行（可从更有利价挪回保本） | v13.3 调整 |
 | 已回退 | 成交封闸 `RegisterExitLegFill` / `exitInProgress` | 不在代码中 |
 | 已回退 | 价格护栏 `IsExitPriceSafe`（拒发"提交即成交"的腿） | 不在代码中 |
 | 已回退 | `CreateFreshOcoId()`（补腿强制新建 OCO ID） | 不在代码中 |
@@ -187,7 +189,9 @@ private string QuantitySyncKey(Order order)
 | `SynchronizeOwnedBracketQuantity` | 2415 | 只改数量，显式携带当前确认价 |
 | `SynchronizeTp1Quantity` | 2485 | TP1 数量只向下收敛（不得超过持仓） |
 | `ArmAutoBreakevenAfterTp1` | 2533 | TP1 成交后排 600 ms 自动保本 |
-| `ExecuteAutoBreakevenAfterTp1` | 2544 | 调用 `MoveStopToBreakeven` 并记录结果 |
+| `ExecuteAutoBreakevenAfterTp1` | 2582 | 调用 `MoveStopToBreakeven(false, …)` 并记录结果 |
+| `CancelTp1AfterPositionClosed` | 2602 | SL/TP 吃干净仓位时立即撤 TP1 |
+| `MoveStopToBreakeven` | 1680 / 1686 | 面板入口 / 带 `allowLoosen` 的实现 |
 | `QuantitySyncKey` | 2606 | 尝试计数键（`OrderId`） |
 | `EnsureManagedBracketCoverage` | 2654 | 保护腿覆盖检查与补腿 |
 | `CancelAllOwnedBracketOrders` | 2848 | 只撤本实例订单（含 TP1） |
@@ -259,7 +263,7 @@ private string QuantitySyncKey(Order order)
 
 ---
 
-## 10. TP1 第一止盈（v13.1 新增，v13.2 加自动保本）
+## 10. TP1 第一止盈（v13.1 新增，v13.2 加自动保本，v13.3 放开位置限制）
 
 **定位**：可选的第一个止盈位，只填价格，数量自动推算。目的是在主止盈之前先减掉一半仓位，而不影响原有的 SL / TP 逻辑。
 
@@ -278,18 +282,26 @@ private string QuantitySyncKey(Order order)
 ### 自动保本的三个设计点（v13.2）
 
 1. **延迟 600 ms 而不是立即执行**。TP1 的 `Filled` 回调早于 `Account.Positions` 更新（滞后 25~500 ms），立即改单会读到旧数量。
-2. **直接复用 `MoveStopToBreakeven()`**，因此继承它的三道护栏：持仓方向必须与受管方向一致（否则平仓后仍会去改止损）、必须有有效 Bid/Ask、目标价不得越过市价（Long 必须低于 Bid，Short 必须高于 Ask —— 否则止损一挂就成交，可能开出反向仓）。
+2. **直接复用 `MoveStopToBreakeven(allowLoosen, out message)`**，因此继承它的护栏：持仓方向必须与受管方向一致（否则平仓后仍会去改止损）、必须有有效 Bid/Ask、目标价不得越过市价（Long 必须低于 Bid，Short 必须高于 Ask —— 否则止损一挂就成交，可能开出反向仓）。
 3. **每个持仓周期只做一次**（`autoBeDoneForCycle`），周期重置时复位。若 TP1 一次吃掉整仓（数量=1 时 `ceil(1/2)=1`），仓位已空，`MoveStopToBreakeven()` 会以"持仓为空或方向不符"拒绝执行，日志记 `[TP1 自动保本] 未执行：…`。
+
+**`allowLoosen` 的两套语义（v13.3）**：
+
+| 入口 | 参数 | 行为 |
+|---|---|---|
+| 面板 `Move to BE` 按钮 | `true` | **字面意思**：即使当前止损比保本更有利，也挪到保本；日志追加"保护幅度变大" |
+| TP1 成交后自动保本 | `false` | 只在能**收紧**时动手，绝不把用户已拖到的更有利止损拉回保本 |
 
 **已知限制**：若保本执行时行情尚未订阅（Bid/Ask 无效），会放弃本次自动保本且不重试，需手动点 `Move to BE`；日志会给出原因。
 
-**三条硬约束（写在代码里的拒绝条件）**：
+**两条硬性拒绝条件**：
 
-1. TP1 必须比自动止盈更靠近开仓价（Long: TP1 < TP；Short: TP1 > TP）。否则止盈先成交后，遗留的 TP1 会变成反向开仓单 —— 因为它不在 OCO 组里，不会被自动撤销。
-2. 价格不得落在可立即成交一侧（Long: 高于当前 Bid；Short: 低于当前 Ask）。
-3. 已有持仓时（加仓 / 反向）不记录 TP1，只有在"从空仓开新仓"时生效。
+1. 价格不得落在可立即成交一侧（Long: 高于当前 Bid；Short: 低于当前 Ask）。
+2. 已有持仓时（加仓 / 反向）不记录 TP1，只有在"从空仓开新仓"时生效。
 
-**为什么 TP1 敢不用 OCO**：TP1 在 TP 内侧，价格必须先穿过 TP1 才可能触及 TP，所以正常情况下 TP 成交时 TP1 早已成交；万一跳空穿过，靠空仓确认后的 `CancelAllOwnedBracketOrders()`（`IsOurOrder` 已包含 TP1）兜底撤单。
+**TP1 与主止盈的相对位置（v13.3 起放开）**：原规则要求 TP1 必须比自动止盈更靠近开仓价，否则拒发。该限制已取消 —— TP1 可以挂在止盈外侧，代价是 SL/TP 先成交后 TP1 可能残留，因此新增 `CancelTp1AfterPositionClosed()`：SL/TP 成交且已吃干净仓位时**立即**撤掉 TP1。日志会提示 `[TP1 提示] TP1 位于自动止盈之外（允许）…`。
+
+**为什么敢不用 OCO**：TP1 与 SL/TP 不同组，因此二者互不连带。TP1 成交不会误撤 SL/TP；SL/TP 成交后由 `CancelTp1AfterPositionClosed()`（成交瞬间）与 `CancelAllOwnedBracketOrders()`（空仓确认后，`IsOurOrder` 已包含 TP1）两道兜底撤单。
 
 ---
 
@@ -305,4 +317,4 @@ private string QuantitySyncKey(Order order)
 
 ---
 
-_最后更新：2026-12-10，对应 v13.2（TP1 自动保本）；同步记录"平仓时改 OCO 失败弹窗"为已知可接受问题，并修正已回退设计的描述。_
+_最后更新：2026-12-10，对应 v13.3（放开 TP1 位置限制、Move to BE 按字面执行）；同步记录"平仓时改 OCO 失败弹窗"为已知可接受问题，并修正已回退设计的描述。_

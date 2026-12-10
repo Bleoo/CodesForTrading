@@ -17,7 +17,7 @@ using NinjaTrader.Gui.Tools;
 using NinjaTrader.NinjaScript;
 #endregion
 
-// Position Manager AddOn  ---  v13.2
+// Position Manager AddOn  ---  v13.3
 //
 // 设计原则（与 PositionSyncAndBE 一致，并把"保护"做到底）：
 //   A. 只有"从确认空仓 -> 新开仓"才计算一次初始 SL/TP。同一个持仓周期内，
@@ -49,8 +49,18 @@ using NinjaTrader.NinjaScript;
 //      撤销 SL/TP；常规 SL/TP 的建单、数量同步、补腿逻辑完全不受影响。
 //   4. TP1 只在建仓时提交一次（建初始 bracket 时），不补单、不改价；未填价格或填 0
 //      则不下单。下单成功后 UI 自动清空 TP1 输入框。
-//   5. 安全约束：TP1 必须比自动止盈更靠近开仓价（Long: TP1 < TP；Short: TP1 > TP），
-//      否则拒发；持仓减少时 TP1 数量只向下收敛，避免成交后把手数打到反向。
+//   5. 安全约束：TP1 不得落在可立即成交的一侧；持仓减少时 TP1 数量只向下收敛，
+//      避免成交后把手数打到反向。TP1 允许挂在自动止盈外侧（v13.3 起），
+//      由"SL/TP 成交即撤 TP1"兜底，不让它变成反向开仓单。
+//
+// v13.3 相对 v13.2 的改动：
+//   1. 允许 TP1 价格位于自动止盈之外，不再拒发（原规则：TP1 必须比自动止盈更靠近开仓价）。
+//      代价是 SL/TP 先成交后 TP1 可能残留，故新增 CancelTp1AfterPositionClosed()：
+//      SL/TP 成交且已吃干净仓位时，立即撤销 TP1（独立订单，OCO 不会连带撤）。
+//   2. Move to BE 去掉"已更有利则跳过"的限制：面板按钮按字面意思执行，
+//      即使当前止损比保本更有利，也会把它挪到保本，并在日志中提示"保护幅度变大"。
+//   3. TP1 成交后的自动保本仍只在能收紧时动手（allowLoosen = false），
+//      不会把用户已经拖到的更有利止损拉回保本。
 //
 // v13 相对上一版的改动：
 //   1. 删除面板上的 AUTO ORDER SAFETY（开关 + Resume 按钮）。手数同步恒定开启。
@@ -63,7 +73,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 {
     public class PositionManagerAddOn : AddOnBase
     {
-        public const string BuildTag = "v13.2";
+        public const string BuildTag = "v13.3";
 
         public static PositionManagerService Manager { get; private set; }
 
@@ -1666,7 +1676,14 @@ namespace NinjaTrader.NinjaScript.AddOns
             return flatAllCloseOrderName ?? string.Empty;
         }
 
+        // 面板按钮入口：按字面意思执行 —— 即使当前止损比保本更有利，也把它挪到保本。
         public bool MoveStopToBreakeven(out string message)
+        {
+            return MoveStopToBreakeven(true, out message);
+        }
+
+        // allowLoosen = false 只用于 TP1 自动保本：只在能收紧时动手，不把更有利的止损拉回保本。
+        internal bool MoveStopToBreakeven(bool allowLoosen, out string message)
         {
             message = string.Empty;
             if (!configured || account == null || instrument == null)
@@ -1737,10 +1754,15 @@ namespace NinjaTrader.NinjaScript.AddOns
                     continue;
                 }
 
-                if (side == MarketPosition.Long && targetStopPrice <= order.StopPrice)
-                    continue;
-                if (side == MarketPosition.Short && targetStopPrice >= order.StopPrice)
-                    continue;
+                // allowLoosen = true：不看当前价是否更有利，一律挪到保本（按钮的字面意思）。
+                // allowLoosen = false：只在目标价能收紧保护时才改，避免自动逻辑把好止损改差。
+                if (!allowLoosen)
+                {
+                    if (side == MarketPosition.Long && targetStopPrice <= order.StopPrice)
+                        continue;
+                    if (side == MarketPosition.Short && targetStopPrice >= order.StopPrice)
+                        continue;
+                }
 
                 stops.Add(order);
             }
@@ -1751,8 +1773,10 @@ namespace NinjaTrader.NinjaScript.AddOns
                     message = "本 AddOn 止损单正在提交、改单或撤单过程中，请等待状态确认。";
                 else if (!foundOurStop)
                     message = "没有找到本 AddOn 当前的活动止损单。";
+                else if (!allowLoosen)
+                    message = "当前止损已处于目标价或更有利的位置，自动保本不改动它。";
                 else
-                    message = "当前止损已经处于目标价或更有利的位置，无需修改。";
+                    message = "没有可改价的止损单。";
                 return false;
             }
 
@@ -1764,6 +1788,14 @@ namespace NinjaTrader.NinjaScript.AddOns
 
             try
             {
+                // 记录本次是否"放宽"了保护：把止损从更有利的位置移回保本属于放宽，日志里要说清楚。
+                bool loosening = false;
+                foreach (Order order in stops)
+                {
+                    if (side == MarketPosition.Long ? targetStopPrice < order.StopPrice : targetStopPrice > order.StopPrice)
+                        loosening = true;
+                }
+
                 foreach (Order order in stops)
                     order.StopPriceChanged = targetStopPrice;
                 account.Change(stops.ToArray());
@@ -1774,6 +1806,8 @@ namespace NinjaTrader.NinjaScript.AddOns
                 ArmPriceGuard();
                 message = string.Format("已提交 {0} 张止损改单，目标价={1}；只修改 StopPrice，不改变数量和止盈价格。等待账户确认。",
                     stops.Count, targetStopPrice);
+                if (loosening)
+                    message += " 注意：本次把止损从更有利的位置移回保本，保护幅度变大。";
                 Log("[Move to BE] " + message);
                 return true;
             }
@@ -2252,6 +2286,10 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (order.Name == tp1OrderName && order.OrderState == OrderState.Filled)
                 ArmAutoBreakevenAfterTp1();
 
+            // SL/TP 成交并清空仓位 → 立即撤掉独立挂着的 TP1（它不在 OCO 组里，不会被连带撤销）。
+            if ((order.Name == stopOrderName || order.Name == targetOrderName) && order.OrderState == OrderState.Filled)
+                CancelTp1AfterPositionClosed(order);
+
             if (order.OrderState == OrderState.Rejected)
             {
                 if (order.Name == stopOrderName && !stopLegRepairBlocked)
@@ -2545,8 +2583,10 @@ namespace NinjaTrader.NinjaScript.AddOns
         {
             autoBeDoneForCycle = true;
 
+            // allowLoosen = false：自动保本只在"能收紧"时动手，绝不把已经更有利的止损拉回保本。
+            // 手动点 Move to BE 走的是 allowLoosen = true（遵循按钮的字面意思）。
             string message;
-            if (MoveStopToBreakeven(out message))
+            if (MoveStopToBreakeven(false, out message))
             {
                 Log("[TP1 自动保本] 已执行：" + message);
                 return;
@@ -2555,6 +2595,38 @@ namespace NinjaTrader.NinjaScript.AddOns
             // 未执行分两种：仓位已平/已不归本实例管理（正常，TP1 一次吃掉整仓时会走这里）；
             // 其余原因（无有效行情、止损正在过渡、限流）需要人工留意。
             Log("[TP1 自动保本] 未执行：" + message);
+        }
+
+        // TP1 是独立订单，不会被 OCO 连带撤销。SL/TP 成交清空仓位时必须立刻撤掉它，
+        // 否则它会在账户已空的情况下继续挂着，一旦被触发就是反向开仓（TP1 挂在止盈外侧时尤甚）。
+        private void CancelTp1AfterPositionClosed(Order filledLeg)
+        {
+            if (filledLeg == null || filledLeg.Filled <= 0)
+                return;
+            // 只处理"这一腿已把仓位吃干净"的情况；部分成交时仓位还在，TP1 继续有效。
+            if (filledLeg.Filled < latestQuantity)
+                return;
+
+            Order tp1 = null;
+            foreach (Order order in GetAccountOrdersSnapshot())
+            {
+                if (order.Name != tp1OrderName || !IsCancelableState(order.OrderState))
+                    continue;
+                tp1 = order;
+                break;
+            }
+            if (tp1 == null)
+                return;
+
+            try
+            {
+                account.Cancel(new Order[] { tp1 });
+                Log("[TP1 撤单] SL/TP 成交已清空仓位，立即撤销 TP1（独立订单，OCO 不会连带撤它）。");
+            }
+            catch (Exception ex)
+            {
+                Log("[TP1 撤单失败] " + ex.Message);
+            }
         }
 
         private void SnapshotExpectedPricesForGuard(MarketPosition side, Order changedOrder)
@@ -3402,17 +3474,15 @@ namespace NinjaTrader.NinjaScript.AddOns
                     {
                         Log("[TP1 未提交] " + tp1GuardReason + "。本次只创建常规 SL/TP。");
                     }
-                    else if (!tp1CloserThanTarget)
-                    {
-                        Log(string.Format("[TP1 未提交] TP1={0} 必须比自动止盈 {1} 更靠近开仓价（Long: TP1 < TP；Short: TP1 > TP）。"
-                            + "否则止盈先成交后，遗留的 TP1 会变成反向开仓单。", tp1Price, targetPrice));
-                    }
                     else
                     {
                         tp1 = account.CreateOrder(instrument, exitAction, OrderType.Limit, OrderEntry.Automated,
                             TimeInForce.Day, tp1Quantity, tp1Price, 0, string.Empty, tp1OrderName, Core.Globals.MaxDate, null);
                         if (tp1 == null)
                             Log("[TP1 未提交] CreateOrder 返回 null，本次只创建常规 SL/TP。");
+                        else if (!tp1CloserThanTarget)
+                            Log(string.Format("[TP1 提示] TP1={0} 位于自动止盈 {1} 之外（允许）。若 SL/TP 先成交清空仓位，"
+                                + "本程序会立即撤销 TP1，避免它变成反向开仓单。", tp1Price, targetPrice));
                     }
                 }
 
