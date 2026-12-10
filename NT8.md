@@ -4,7 +4,7 @@
 
 所有结论均以本仓库 `NinjaScript.cs` 的实际运行日志为依据，日志片段来自真实成交（MNQ，PAAPEX / Rithmic 通道）。
 
-> **版本对应**：本文对应代码基线 `14dcdde` + `v13.1`（TP1 第一止盈）。行号为当前版本的近似值，改动后请用方法名检索。
+> **版本对应**：本文对应代码基线 `14dcdde` + `v13.2`（TP1 第一止盈、TP1 成交后自动保本）。行号为当前版本的近似值，改动后请用方法名检索。
 > 文中凡标注「已回退」的设计，指 2026-12-10 曾被实现、随后按用户要求整体回退的方案，仅作知识保留，**不在当前代码中**。
 
 ---
@@ -18,6 +18,7 @@
 | 已实现 | 数量同步（只改数量、显式携带当前确认价） | 在用 |
 | 已实现 | 价格守护 `RunPriceGuard`（4 秒窗口、纠正上限 1 次） | 在用 |
 | 已实现 | TP1 第一止盈（独立订单、不并入 OCO 组） | v13.1 新增 |
+| 已实现 | TP1 成交后自动保本（延迟 600 ms，复用 Move to BE） | v13.2 新增 |
 | 已回退 | 成交封闸 `RegisterExitLegFill` / `exitInProgress` | 不在代码中 |
 | 已回退 | 价格护栏 `IsExitPriceSafe`（拒发"提交即成交"的腿） | 不在代码中 |
 | 已回退 | `CreateFreshOcoId()`（补腿强制新建 OCO ID） | 不在代码中 |
@@ -177,24 +178,26 @@ private string QuantitySyncKey(Order order)
 
 | 方法 | 近似行号 | 职责 |
 |---|---|---|
-| `Log` | 1799 | 面板日志 + Output 输出 |
-| `AllowOrderOperation` | 1840 | 全局限流（60 秒 20 次） |
-| `ProcessPositionSnapshot` | 2046 | 持仓快照总入口；周期切换、数量同步、补腿调度 |
-| `ProcessOrderUpdate` | 2186 | 订单事件入口；OCO 自愈登记、价格守护、价格捕获、持仓复核 |
-| `CaptureConfirmedManagedPrice` | 2286 | 记录经纪商确认后的工作价（记忆价） |
-| `RunPriceGuard` | 2329 | 价格守护：改单后工作价偏离已确认价则纠正一次 |
-| `SynchronizeOwnedBracketQuantity` | 2394 | 只改数量，显式携带当前确认价 |
-| `SynchronizeTp1Quantity` | 2464 | TP1 数量只向下收敛（不得超过持仓） |
-| `QuantitySyncKey` | 2556 | 尝试计数键（`OrderId`） |
-| `EnsureManagedBracketCoverage` | 2604 | 保护腿覆盖检查与补腿 |
-| `CancelAllOwnedBracketOrders` | 2798 | 只撤本实例订单（含 TP1） |
-| `HasActiveOurExitLegs` | 2827 | 是否仍有本实例活动订单 |
-| `IsOurOrder` | 2857 | 归属判定（订单名主键） |
-| `ResetManagedCycleState` | 3174 | 周期重置 |
-| `FinalizeManagedPositionFlat` | 3202 | 空仓确认后的收尾 |
-| `TryCreatePendingBracket` | 3214 | 待建 bracket 调度 |
-| `CreateInitialBracketOrders` | 3267 | 新持仓周期建立初始 SL/TP（+ TP1） |
-| `HandleFlatAllFilled` | 3447 | Flat All 成交后的全撤流程 |
+| `Log` | 1816 | 面板日志 + Output 输出 |
+| `AllowOrderOperation` | 1857 | 全局限流（60 秒 20 次） |
+| `ProcessPositionSnapshot` | 2063 | 持仓快照总入口；周期切换、数量同步、补腿调度 |
+| `ProcessOrderUpdate` | 2203 | 订单事件入口；OCO 自愈登记、价格守护、价格捕获、TP1 自动保本排队 |
+| `CaptureConfirmedManagedPrice` | 2307 | 记录经纪商确认后的工作价（记忆价） |
+| `RunPriceGuard` | 2350 | 价格守护：改单后工作价偏离已确认价则纠正一次 |
+| `SynchronizeOwnedBracketQuantity` | 2415 | 只改数量，显式携带当前确认价 |
+| `SynchronizeTp1Quantity` | 2485 | TP1 数量只向下收敛（不得超过持仓） |
+| `ArmAutoBreakevenAfterTp1` | 2533 | TP1 成交后排 600 ms 自动保本 |
+| `ExecuteAutoBreakevenAfterTp1` | 2544 | 调用 `MoveStopToBreakeven` 并记录结果 |
+| `QuantitySyncKey` | 2606 | 尝试计数键（`OrderId`） |
+| `EnsureManagedBracketCoverage` | 2654 | 保护腿覆盖检查与补腿 |
+| `CancelAllOwnedBracketOrders` | 2848 | 只撤本实例订单（含 TP1） |
+| `HasActiveOurExitLegs` | 2877 | 是否仍有本实例活动订单 |
+| `IsOurOrder` | 2907 | 归属判定（订单名主键） |
+| `ResetManagedCycleState` | 3224 | 周期重置 |
+| `FinalizeManagedPositionFlat` | 3254 | 空仓确认后的收尾 |
+| `TryCreatePendingBracket` | 3266 | 待建 bracket 调度 |
+| `CreateInitialBracketOrders` | 3319 | 新持仓周期建立初始 SL/TP（+ TP1） |
+| `HandleFlatAllFilled` | 3499 | Flat All 成交后的全撤流程 |
 
 ---
 
@@ -256,7 +259,7 @@ private string QuantitySyncKey(Order order)
 
 ---
 
-## 10. v13.1 新增：TP1 第一止盈
+## 10. TP1 第一止盈（v13.1 新增，v13.2 加自动保本）
 
 **定位**：可选的第一个止盈位，只填价格，数量自动推算。目的是在主止盈之前先减掉一半仓位，而不影响原有的 SL / TP 逻辑。
 
@@ -270,6 +273,15 @@ private string QuantitySyncKey(Order order)
 | 输入框清空 | 市价单提交成功后 `tp1InputResetToken++`，UI 比对快照后把输入框置 0 |
 | 是否参与腿逻辑 | **否**。`IsCorrectExitOrderForSide()` 不认 TP1，补腿 / 数量同步 / 价格守护三处全部跳过它 |
 | 数量收敛 | `SynchronizeTp1Quantity()`：持仓减少到小于 TP1 数量时把 TP1 改小，避免多卖出手数造成反向开仓（只向下收敛） |
+| 成交后动作 | **自动保本**：TP1 进入 `Filled` 后 600 ms，把本实例止损推到 `均价 ± BE Offset`（v13.2） |
+
+### 自动保本的三个设计点（v13.2）
+
+1. **延迟 600 ms 而不是立即执行**。TP1 的 `Filled` 回调早于 `Account.Positions` 更新（滞后 25~500 ms），立即改单会读到旧数量。
+2. **直接复用 `MoveStopToBreakeven()`**，因此继承它的三道护栏：持仓方向必须与受管方向一致（否则平仓后仍会去改止损）、必须有有效 Bid/Ask、目标价不得越过市价（Long 必须低于 Bid，Short 必须高于 Ask —— 否则止损一挂就成交，可能开出反向仓）。
+3. **每个持仓周期只做一次**（`autoBeDoneForCycle`），周期重置时复位。若 TP1 一次吃掉整仓（数量=1 时 `ceil(1/2)=1`），仓位已空，`MoveStopToBreakeven()` 会以"持仓为空或方向不符"拒绝执行，日志记 `[TP1 自动保本] 未执行：…`。
+
+**已知限制**：若保本执行时行情尚未订阅（Bid/Ask 无效），会放弃本次自动保本且不重试，需手动点 `Move to BE`；日志会给出原因。
 
 **三条硬约束（写在代码里的拒绝条件）**：
 
@@ -293,4 +305,4 @@ private string QuantitySyncKey(Order order)
 
 ---
 
-_最后更新：2026-12-10，对应 v13.1（TP1）；同步记录"平仓时改 OCO 失败弹窗"为已知可接受问题，并修正已回退设计的描述。_
+_最后更新：2026-12-10，对应 v13.2（TP1 自动保本）；同步记录"平仓时改 OCO 失败弹窗"为已知可接受问题，并修正已回退设计的描述。_

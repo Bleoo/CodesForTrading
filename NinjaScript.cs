@@ -17,7 +17,7 @@ using NinjaTrader.Gui.Tools;
 using NinjaTrader.NinjaScript;
 #endregion
 
-// Position Manager AddOn  ---  v13.1
+// Position Manager AddOn  ---  v13.2
 //
 // 设计原则（与 PositionSyncAndBE 一致，并把"保护"做到底）：
 //   A. 只有"从确认空仓 -> 新开仓"才计算一次初始 SL/TP。同一个持仓周期内，
@@ -30,6 +30,15 @@ using NinjaTrader.NinjaScript;
 //      已确认价（典型原因：改单被旧价重建），立即纠正回来，最多 2 次。
 //   E. 任何入口异常都被吞掉并写入日志，不会逃逸到 NinjaTrader 顶层触发错误弹窗。
 //   F. 本实例只认自己的订单名（含实例 token），不修改、不撤销手动单与其他策略单。
+//
+// v13.2 相对 v13.1 的改动（TP1 成交后自动保本）：
+//   1. TP1 单进入 Filled 后，自动把本实例止损推到保本（均价 ± BE Offset ticks）。
+//   2. 不是立即执行：延迟 AutoBreakevenDelayMs（600ms）由看门狗触发，等 Account.Positions
+//      跟上真实数量，避免在"仓位已平但快照仍是旧数量"的窗口里改止损。
+//   3. 直接复用 MoveStopToBreakeven()，因此继承它的三道护栏：方向必须与受管方向一致、
+//      必须有有效 Bid/Ask、目标价不得越过市价（否则会一挂就成交）。
+//   4. TP1 一次吃掉整仓（数量=1 时）不会推保本：仓位已空，MoveStopToBreakeven 会拒绝执行。
+//   5. 每个持仓周期只自动保本一次（autoBeDoneForCycle），周期重置时复位。
 //
 // v13.1 相对 v13 的改动（TP1 第一止盈 + 版本号机制）：
 //   1. 版本号改为「主.次」格式：BuildTag = "v13.1"。此后每次修改递增次版本，
@@ -54,7 +63,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 {
     public class PositionManagerAddOn : AddOnBase
     {
-        public const string BuildTag = "v13.1";
+        public const string BuildTag = "v13.2";
 
         public static PositionManagerService Manager { get; private set; }
 
@@ -1251,6 +1260,10 @@ namespace NinjaTrader.NinjaScript.AddOns
         private const int PriceGuardWindowSeconds = 4;
         private const int MaxPriceGuardCorrections = 1;
 
+        // TP1 成交后等持仓数量落地（Account.Positions 滞后实测 25~500ms）再推保本，
+        // 避免在"仓位已平、快照仍是旧数量"的窗口里把止损设到错误的一侧。
+        private const int AutoBreakevenDelayMs = 600;
+
         private readonly Dispatcher dispatcher;
         private readonly DispatcherTimer watchdog;
         private readonly Queue<string> recentLogs = new Queue<string>();
@@ -1292,6 +1305,10 @@ namespace NinjaTrader.NinjaScript.AddOns
         private double pendingTp1Price;
         // 市价单成功提交后 +1；UI 比对到变化就清空 TP1 价格输入框。
         private int tp1InputResetToken;
+
+        // ===== TP1 成交后自动保本 =====
+        private DateTime autoBePendingUtc = DateTime.MinValue;
+        private bool autoBeDoneForCycle;
 
         // ===== 价格守护 =====
         private double expectedStopPrice;
@@ -2231,6 +2248,10 @@ namespace NinjaTrader.NinjaScript.AddOns
 
             CaptureConfirmedManagedPrice(order);
 
+            // TP1 成交 → 排队自动保本（延迟执行，见 ArmAutoBreakevenAfterTp1）。
+            if (order.Name == tp1OrderName && order.OrderState == OrderState.Filled)
+                ArmAutoBreakevenAfterTp1();
+
             if (order.OrderState == OrderState.Rejected)
             {
                 if (order.Name == stopOrderName && !stopLegRepairBlocked)
@@ -2505,6 +2526,35 @@ namespace NinjaTrader.NinjaScript.AddOns
             {
                 Log("[TP1 数量收敛失败] " + ex.Message);
             }
+        }
+
+        // TP1 成交后自动保本：这里只排队，真正的改单由看门狗在延迟后执行。
+        // 原因：TP1 的 Filled 回调比 Account.Positions 更新早，立即改单会读到旧数量。
+        private void ArmAutoBreakevenAfterTp1()
+        {
+            if (autoBeDoneForCycle || autoBePendingUtc != DateTime.MinValue)
+                return;
+
+            autoBePendingUtc = DateTime.Now;
+            watchdog.Start();
+            Log(string.Format("[TP1 自动保本] 检测到 TP1 成交，{0} 毫秒后把止损推到保本（等待持仓数量落地）。",
+                AutoBreakevenDelayMs));
+        }
+
+        private void ExecuteAutoBreakevenAfterTp1()
+        {
+            autoBeDoneForCycle = true;
+
+            string message;
+            if (MoveStopToBreakeven(out message))
+            {
+                Log("[TP1 自动保本] 已执行：" + message);
+                return;
+            }
+
+            // 未执行分两种：仓位已平/已不归本实例管理（正常，TP1 一次吃掉整仓时会走这里）；
+            // 其余原因（无有效行情、止损正在过渡、限流）需要人工留意。
+            Log("[TP1 自动保本] 未执行：" + message);
         }
 
         private void SnapshotExpectedPricesForGuard(MarketPosition side, Order changedOrder)
@@ -3181,6 +3231,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             activeTp1Order = null;
             managedStopPrice = 0;
             managedTargetPrice = 0;
+            autoBePendingUtc = DateTime.MinValue;
+            autoBeDoneForCycle = false;
             expectedStopPrice = 0;
             expectedTargetPrice = 0;
             priceGuardUntilUtc = DateTime.MinValue;
@@ -3556,10 +3608,19 @@ namespace NinjaTrader.NinjaScript.AddOns
                     }
                 }
 
+                // TP1 成交后自动保本：延迟到持仓数量落地后再执行。
+                if (autoBePendingUtc != DateTime.MinValue &&
+                    (DateTime.Now - autoBePendingUtc).TotalMilliseconds >= AutoBreakevenDelayMs)
+                {
+                    autoBePendingUtc = DateTime.MinValue;
+                    ExecuteAutoBreakevenAfterTp1();
+                }
+
                 if (pendingBracketCreation && !flatAllBusy)
                     TryCreatePendingBracket();
 
-                if (!flatAllBusy && flatObservedSince == DateTime.MinValue && !pendingBracketCreation)
+                if (!flatAllBusy && flatObservedSince == DateTime.MinValue && !pendingBracketCreation &&
+                    autoBePendingUtc == DateTime.MinValue)
                     watchdog.Stop();
             }
             catch (Exception ex)
