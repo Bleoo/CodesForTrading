@@ -17,7 +17,7 @@ using NinjaTrader.Gui.Tools;
 using NinjaTrader.NinjaScript;
 #endregion
 
-// Position Manager AddOn  ---  v13.3
+// Position Manager AddOn  ---  v13.4
 //
 // 设计原则（与 PositionSyncAndBE 一致，并把"保护"做到底）：
 //   A. 只有"从确认空仓 -> 新开仓"才计算一次初始 SL/TP。同一个持仓周期内，
@@ -62,6 +62,14 @@ using NinjaTrader.NinjaScript;
 //   3. TP1 成交后的自动保本仍只在能收紧时动手（allowLoosen = false），
 //      不会把用户已经拖到的更有利止损拉回保本。
 //
+// v13.4 相对 v13.3 的改动（按「下单数量」建仓）：
+//   1. 建 bracket 的数量改用 ticket 的下单量，而不是建仓瞬间的已成交量。
+//      原缺陷：3 手市价单先成交 2 手，程序按 2 手算 → 止损距离被稀释（$50 摊到 2 手 → 50 ticks
+//      而非 33 ticks，补到 3 手后实际风险 $75）、TP1 只有 1 手而非 2 手。
+//   2. 建仓单成交期间（最多 3 秒）暂停手数同步与 TP1 收敛，避免出现"先减后加"的改单抖动，
+//      以及中间一瞬间保护量偏小。
+//   3. 若最终成交少于下单量，保护腿数量由手数同步自动向下收敛（既有行为）。
+//
 // v13 相对上一版的改动：
 //   1. 删除面板上的 AUTO ORDER SAFETY（开关 + Resume 按钮）。手数同步恒定开启。
 //   2. 新增 bracketIssuedForCurrentPosition 闸门：一个持仓周期只允许创建一次初始
@@ -73,7 +81,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 {
     public class PositionManagerAddOn : AddOnBase
     {
-        public const string BuildTag = "v13.3";
+        public const string BuildTag = "v13.4";
 
         public static PositionManagerService Manager { get; private set; }
 
@@ -1310,6 +1318,13 @@ namespace NinjaTrader.NinjaScript.AddOns
         private double managedStopPrice;
         private double managedTargetPrice;
 
+        // 本次建仓的「下单数量」：市价单视为全部成交，bracket 与 TP1 都按它计算。
+        // 分批成交时若按 Account.Positions 的已成交量算，止损距离会被稀释、TP1 会少一手。
+        private int pendingEntryQuantity;
+        // 建仓单本身：成交过程中持仓量还在变，此时不要按"已成交量"去收敛保护腿。
+        private Order pendingEntryOrder;
+        private DateTime pendingEntryOrderUtc = DateTime.MinValue;
+
         // ===== TP1（第一止盈）=====
         // 只填价格，数量 = ceil(开仓数量 / 2)。一次建仓只用一次，用后清零。
         private double pendingTp1Price;
@@ -1544,6 +1559,9 @@ namespace NinjaTrader.NinjaScript.AddOns
                 }
             }
 
+            // 建仓数量按 ticket 的下单量记录（仅空仓建仓时有效；加仓不建新 bracket）。
+            pendingEntryQuantity = currentQuantity > 0 ? 0 : quantity;
+
             OrderAction action;
             if (buy)
                 action = side == MarketPosition.Short ? OrderAction.BuyToCover : OrderAction.Buy;
@@ -1559,6 +1577,8 @@ namespace NinjaTrader.NinjaScript.AddOns
                     throw new InvalidOperationException("CreateOrder 返回 null。");
 
                 pendingTp1Price = normalizedTp1;
+                pendingEntryOrder = order;
+                pendingEntryOrderUtc = DateTime.Now;
                 account.Submit(new Order[] { order });
 
                 // 下单成功：推进计数，UI 据此清空 TP1 价格输入框。
@@ -1577,6 +1597,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             catch (Exception ex)
             {
                 pendingTp1Price = 0;
+                pendingEntryQuantity = 0;
+                pendingEntryOrder = null;
                 message = "市价单提交失败：" + ex.Message;
                 Log("[Order Ticket 错误] " + message);
                 return false;
@@ -2455,6 +2477,12 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (!isManagingPosition || account == null || instrument == null || positionQuantity <= 0)
                 return;
 
+            // 建仓单仍在成交中：bracket 是按「下单数量」建的，而持仓量还在变；
+            // 若此时按已成交量收敛，会先减后加（改单抖动），中间一瞬保护量偏小。最多等 3 秒。
+            if (pendingEntryOrder != null && IsActiveOrPendingState(pendingEntryOrder.OrderState) &&
+                (DateTime.Now - pendingEntryOrderUtc).TotalSeconds < 3)
+                return;
+
             foreach (Order order in GetAccountOrdersSnapshot())
             {
                 if (!IsOurOrder(order) || !IsCorrectExitOrderForSide(order, side))
@@ -2523,6 +2551,11 @@ namespace NinjaTrader.NinjaScript.AddOns
         private void SynchronizeTp1Quantity(MarketPosition side, int positionQuantity)
         {
             if (!isManagingPosition || account == null || instrument == null || positionQuantity <= 0)
+                return;
+
+            // 同上：建仓单未成交完毕时不要收缩 TP1，否则会先缩到当前持仓、后面又回不来。
+            if (pendingEntryOrder != null && IsActiveOrPendingState(pendingEntryOrder.OrderState) &&
+                (DateTime.Now - pendingEntryOrderUtc).TotalSeconds < 3)
                 return;
 
             Order tp1 = null;
@@ -3305,6 +3338,9 @@ namespace NinjaTrader.NinjaScript.AddOns
             managedTargetPrice = 0;
             autoBePendingUtc = DateTime.MinValue;
             autoBeDoneForCycle = false;
+            pendingEntryQuantity = 0;
+            pendingEntryOrder = null;
+            pendingEntryOrderUtc = DateTime.MinValue;
             expectedStopPrice = 0;
             expectedTargetPrice = 0;
             priceGuardUntilUtc = DateTime.MinValue;
@@ -3393,9 +3429,19 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (account == null || instrument == null || side == MarketPosition.Flat || quantity <= 0)
                 return;
 
+            // 建仓数量以「下单数量」为准：市价单视为全部成交。
+            // 分批成交时 Account.Positions 会先报较小的量（实测先报 2/3），若按它计算，
+            // 止损距离会被稀释（$50 预算摊到更少的手数 → 距离更远）、TP1 也会少一手。
+            int plannedQuantity = pendingEntryQuantity > quantity ? pendingEntryQuantity : quantity;
+            pendingEntryQuantity = 0;
+
+            if (plannedQuantity != quantity)
+                Log(string.Format("[建仓数量] 下单 {0} 手，当前已成交 {1} 手；本周期按 {0} 手计算保护价与 TP1 数量，"
+                    + "保护单数量若超出实际持仓会由手数同步自动收敛。", plannedQuantity, quantity));
+
             // TP1 只在建仓这一拍生效一次：先取出并清零，避免后续周期复用旧价格。
             double tp1Price = pendingTp1Price;
-            int tp1Quantity = (quantity + 1) / 2;
+            int tp1Quantity = (plannedQuantity + 1) / 2;
             pendingTp1Price = 0;
 
             if (HasActiveOurExitLegs())
@@ -3428,8 +3474,8 @@ namespace NinjaTrader.NinjaScript.AddOns
 
             try
             {
-                int stopTicks = CalculateDistanceTicks(stopLossRiskAmount, quantity, "初始止损");
-                int targetTicks = CalculateDistanceTicks(takeProfitTargetAmount, quantity, "初始止盈");
+                int stopTicks = CalculateDistanceTicks(stopLossRiskAmount, plannedQuantity, "初始止损");
+                int targetTicks = CalculateDistanceTicks(takeProfitTargetAmount, plannedQuantity, "初始止盈");
                 double tickSize = instrument.MasterInstrument.TickSize;
                 double stopPrice = side == MarketPosition.Long
                     ? instrument.MasterInstrument.RoundToTickSize(averagePrice - stopTicks * tickSize)
@@ -3441,9 +3487,9 @@ namespace NinjaTrader.NinjaScript.AddOns
                 string oco = "PMOCO_" + instanceToken + "_" + Guid.NewGuid().ToString("N");
 
                 Order stop = account.CreateOrder(instrument, exitAction, OrderType.StopMarket, OrderEntry.Automated,
-                    TimeInForce.Day, quantity, 0, stopPrice, oco, stopOrderName, Core.Globals.MaxDate, null);
+                    TimeInForce.Day, plannedQuantity, 0, stopPrice, oco, stopOrderName, Core.Globals.MaxDate, null);
                 Order target = account.CreateOrder(instrument, exitAction, OrderType.Limit, OrderEntry.Automated,
-                    TimeInForce.Day, quantity, targetPrice, 0, oco, targetOrderName, Core.Globals.MaxDate, null);
+                    TimeInForce.Day, plannedQuantity, targetPrice, 0, oco, targetOrderName, Core.Globals.MaxDate, null);
 
                 if (stop == null || target == null)
                     throw new InvalidOperationException("CreateOrder 未能创建完整的止损/止盈订单对。");
@@ -3511,10 +3557,10 @@ namespace NinjaTrader.NinjaScript.AddOns
 
                 if (tp1 != null)
                     Log(string.Format("[TP1 已提交] 价格={0} | 数量={1}（= {2} / 2 向上取整）| 独立订单，不并入 SL/TP 的 OCO 组。",
-                        tp1Price, tp1Quantity, quantity));
+                        tp1Price, tp1Quantity, plannedQuantity));
 
                 Log(string.Format("[初始 Bracket 已提交/新周期] OCO={0} | {1} x {2} | SL={3} ({4} ticks / {5:F2}) | TP={6} ({7} ticks / {8:F2})。此后本周期不再按均价重算保护价。",
-                    oco, side, quantity, stopPrice, stopTicks, stopLossRiskAmount,
+                    oco, side, plannedQuantity, stopPrice, stopTicks, stopLossRiskAmount,
                     targetPrice, targetTicks, takeProfitTargetAmount));
             }
             catch (Exception ex)

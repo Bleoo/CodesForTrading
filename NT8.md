@@ -4,7 +4,7 @@
 
 所有结论均以本仓库 `NinjaScript.cs` 的实际运行日志为依据，日志片段来自真实成交（MNQ，PAAPEX / Rithmic 通道）。
 
-> **版本对应**：本文对应代码基线 `14dcdde` + `v13.3`（TP1 第一止盈、TP1 成交后自动保本、Move to BE 按字面执行）。行号为当前版本的近似值，改动后请用方法名检索。
+> **版本对应**：本文对应代码基线 `14dcdde` + `v13.4`（TP1 第一止盈、TP1 成交后自动保本、Move to BE 按字面执行、按下单数量建仓）。行号为当前版本的近似值，改动后请用方法名检索。
 > 文中凡标注「已回退」的设计，指 2026-12-10 曾被实现、随后按用户要求整体回退的方案，仅作知识保留，**不在当前代码中**。
 
 ---
@@ -21,6 +21,7 @@
 | 已实现 | TP1 成交后自动保本（延迟 600 ms，复用 Move to BE） | v13.2 新增 |
 | 已实现 | TP1 允许挂在自动止盈外侧；SL/TP 成交即撤 TP1 | v13.3 调整 |
 | 已实现 | Move to BE 按字面执行（可从更有利价挪回保本） | v13.3 调整 |
+| 已实现 | 建仓按「下单数量」计算保护价与 TP1 数量 | v13.4 新增 |
 | 已回退 | 成交封闸 `RegisterExitLegFill` / `exitInProgress` | 不在代码中 |
 | 已回退 | 价格护栏 `IsExitPriceSafe`（拒发"提交即成交"的腿） | 不在代码中 |
 | 已回退 | `CreateFreshOcoId()`（补腿强制新建 OCO ID） | 不在代码中 |
@@ -180,28 +181,28 @@ private string QuantitySyncKey(Order order)
 
 | 方法 | 近似行号 | 职责 |
 |---|---|---|
-| `Log` | 1816 | 面板日志 + Output 输出 |
-| `AllowOrderOperation` | 1857 | 全局限流（60 秒 20 次） |
-| `ProcessPositionSnapshot` | 2063 | 持仓快照总入口；周期切换、数量同步、补腿调度 |
-| `ProcessOrderUpdate` | 2203 | 订单事件入口；OCO 自愈登记、价格守护、价格捕获、TP1 自动保本排队 |
-| `CaptureConfirmedManagedPrice` | 2307 | 记录经纪商确认后的工作价（记忆价） |
-| `RunPriceGuard` | 2350 | 价格守护：改单后工作价偏离已确认价则纠正一次 |
-| `SynchronizeOwnedBracketQuantity` | 2415 | 只改数量，显式携带当前确认价 |
-| `SynchronizeTp1Quantity` | 2485 | TP1 数量只向下收敛（不得超过持仓） |
-| `ArmAutoBreakevenAfterTp1` | 2533 | TP1 成交后排 600 ms 自动保本 |
-| `ExecuteAutoBreakevenAfterTp1` | 2582 | 调用 `MoveStopToBreakeven(false, …)` 并记录结果 |
-| `CancelTp1AfterPositionClosed` | 2602 | SL/TP 吃干净仓位时立即撤 TP1 |
-| `MoveStopToBreakeven` | 1680 / 1686 | 面板入口 / 带 `allowLoosen` 的实现 |
-| `QuantitySyncKey` | 2606 | 尝试计数键（`OrderId`） |
-| `EnsureManagedBracketCoverage` | 2654 | 保护腿覆盖检查与补腿 |
-| `CancelAllOwnedBracketOrders` | 2848 | 只撤本实例订单（含 TP1） |
-| `HasActiveOurExitLegs` | 2877 | 是否仍有本实例活动订单 |
-| `IsOurOrder` | 2907 | 归属判定（订单名主键） |
-| `ResetManagedCycleState` | 3224 | 周期重置 |
-| `FinalizeManagedPositionFlat` | 3254 | 空仓确认后的收尾 |
-| `TryCreatePendingBracket` | 3266 | 待建 bracket 调度 |
-| `CreateInitialBracketOrders` | 3319 | 新持仓周期建立初始 SL/TP（+ TP1） |
-| `HandleFlatAllFilled` | 3499 | Flat All 成交后的全撤流程 |
+| `Log` | 1872 | 面板日志 + Output 输出 |
+| `AllowOrderOperation` | 1913 | 全局限流（60 秒 20 次） |
+| `ProcessPositionSnapshot` | 2119 | 持仓快照总入口；周期切换、数量同步、补腿调度 |
+| `ProcessOrderUpdate` | 2259 | 订单事件入口；OCO 自愈登记、价格守护、价格捕获、TP1 自动保本排队、成交即撤 TP1 |
+| `CaptureConfirmedManagedPrice` | 2367 | 记录经纪商确认后的工作价（记忆价） |
+| `RunPriceGuard` | 2410 | 价格守护：改单后工作价偏离已确认价则纠正一次 |
+| `SynchronizeOwnedBracketQuantity` | 2475 | 只改数量，显式携带当前确认价；建仓成交中暂停 |
+| `SynchronizeTp1Quantity` | 2551 | TP1 数量只向下收敛（不得超过持仓） |
+| `ArmAutoBreakevenAfterTp1` | 2604 | TP1 成交后排 600 ms 自动保本 |
+| `ExecuteAutoBreakevenAfterTp1` | 2615 | 调用 `MoveStopToBreakeven(false, …)` 并记录结果 |
+| `CancelTp1AfterPositionClosed` | 2635 | SL/TP 吃干净仓位时立即撤 TP1 |
+| `MoveStopToBreakeven` | 1702 / 1708 | 面板入口 / 带 `allowLoosen` 的实现 |
+| `QuantitySyncKey` | 2711 | 尝试计数键（`OrderId`） |
+| `EnsureManagedBracketCoverage` | 2759 | 保护腿覆盖检查与补腿 |
+| `CancelAllOwnedBracketOrders` | 2953 | 只撤本实例订单（含 TP1） |
+| `HasActiveOurExitLegs` | 2982 | 是否仍有本实例活动订单 |
+| `IsOurOrder` | 3012 | 归属判定（订单名主键） |
+| `ResetManagedCycleState` | 3329 | 周期重置 |
+| `FinalizeManagedPositionFlat` | 3362 | 空仓确认后的收尾 |
+| `TryCreatePendingBracket` | 3374 | 待建 bracket 调度 |
+| `CreateInitialBracketOrders` | 3427 | 新持仓周期建立初始 SL/TP（+ TP1） |
+| `HandleFlatAllFilled` | 3615 | Flat All 成交后的全撤流程 |
 
 ---
 
@@ -271,7 +272,7 @@ private string QuantitySyncKey(Order order)
 |---|---|
 | 订单名 | `PM{instanceToken}TP1` |
 | 创建时机 | 只在 `CreateInitialBracketOrders()`（建仓那一拍）提交一次，之后不补单、不改价 |
-| 数量 | `(开仓数量 + 1) / 2` 整数除法 = 向上取整（3→2、4→2、1→1） |
+| 数量 | `(下单数量 + 1) / 2` 整数除法 = 向上取整（3→2、4→2、1→1）。**v13.4 起用 ticket 的下单量，不是建仓瞬间的已成交量** |
 | OCO | **留空**。与 SL/TP 不同组：TP1 成交不连带撤 SL/TP，SL/TP 成交也不连带撤 TP1 |
 | 未填价格 | 价格为 0 或留空 → 不下 TP1 单 |
 | 输入框清空 | 市价单提交成功后 `tp1InputResetToken++`，UI 比对快照后把输入框置 0 |
@@ -284,6 +285,23 @@ private string QuantitySyncKey(Order order)
 1. **延迟 600 ms 而不是立即执行**。TP1 的 `Filled` 回调早于 `Account.Positions` 更新（滞后 25~500 ms），立即改单会读到旧数量。
 2. **直接复用 `MoveStopToBreakeven(allowLoosen, out message)`**，因此继承它的护栏：持仓方向必须与受管方向一致（否则平仓后仍会去改止损）、必须有有效 Bid/Ask、目标价不得越过市价（Long 必须低于 Bid，Short 必须高于 Ask —— 否则止损一挂就成交，可能开出反向仓）。
 3. **每个持仓周期只做一次**（`autoBeDoneForCycle`），周期重置时复位。若 TP1 一次吃掉整仓（数量=1 时 `ceil(1/2)=1`），仓位已空，`MoveStopToBreakeven()` 会以"持仓为空或方向不符"拒绝执行，日志记 `[TP1 自动保本] 未执行：…`。
+
+### 为什么用「下单数量」而不是「已成交量」（v13.4）
+
+市价单会分批成交：实测 `SellShort x 3` 先回报 2 手，**约 15 ms 后**才回报第 3 手。建 bracket 的动作发生在第一个 `PartFilled` 上，若按当时的持仓量计算，会同时错两处：
+
+| 后果 | 按已成交量（2 手） | 按下单量（3 手） |
+|---|---|---|
+| TP1 数量 | 1 手（`ceil(2/2)`） | **2 手** |
+| 止损距离 | 50 ticks（$50 ÷ 2 手 ÷ $0.5） | **33 ticks** |
+| 补满 3 手后的实际风险 | $75（超预算 50%） | **$49.5** |
+
+因此 `CreateInitialBracketOrders()` 用 `pendingEntryQuantity`（ticket 的下单量）计算，而不是快照里的 `quantity`。日志会写 `[建仓数量] 下单 3 手，当前已成交 2 手；本周期按 3 手计算…`。
+
+配套的两条保护：
+
+1. **建仓单成交期间（≤3 秒）暂停手数同步与 TP1 收敛**。否则会先按 2 手把保护腿减到 2、再按 3 手加回 3，产生改单抖动，且中间一瞬保护量偏小。
+2. **若最终成交少于下单量**（部分撤销/拒单），保护腿数量由既有的手数同步自动向下收敛；`SynchronizeTp1Quantity()` 也只向下收敛。
 
 **`allowLoosen` 的两套语义（v13.3）**：
 
@@ -317,4 +335,4 @@ private string QuantitySyncKey(Order order)
 
 ---
 
-_最后更新：2026-12-10，对应 v13.3（放开 TP1 位置限制、Move to BE 按字面执行）；同步记录"平仓时改 OCO 失败弹窗"为已知可接受问题，并修正已回退设计的描述。_
+_最后更新：2026-12-10，对应 v13.4（按「下单数量」建仓）；同步记录"平仓时改 OCO 失败弹窗"为已知可接受问题，并修正已回退设计的描述。_
