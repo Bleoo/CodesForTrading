@@ -4,7 +4,7 @@
 
 所有结论均以本仓库 `NinjaScript.cs` 的实际运行日志为依据，日志片段来自真实成交（MNQ，PAAPEX / Rithmic 通道）。
 
-> **版本对应**：本文对应代码基线 `14dcdde` + `v13.5`（TP1 第一止盈、TP1 成交后自动保本、Move to BE 按字面执行、按下单数量建仓、入场单可观测）。行号为当前版本的近似值，改动后请用方法名检索。
+> **版本对应**：本文对应代码基线 `14dcdde` + `v13.6`（TP1 第一止盈、TP1 成交后自动保本、Move to BE 按字面执行、按下单数量建仓、入场单可观测、面板窗口位置持久化与启动恢复）。行号为当前版本的近似值，改动后请用方法名检索。
 > 文中凡标注「已回退」的设计，指 2026-12-10 曾被实现、随后按用户要求整体回退的方案，仅作知识保留，**不在当前代码中**。
 
 ---
@@ -23,6 +23,7 @@
 | 已实现 | Move to BE 按字面执行（可从更有利价挪回保本） | v13.3 调整 |
 | 已实现 | 建仓按「下单数量」计算保护价与 TP1 数量 | v13.4 新增 |
 | 已实现 | 入场单终态可见（成交/被拒/被撤）+ 建仓失败清残留 | v13.5 新增 |
+| 已实现 | 面板窗口位置/尺寸/最大化记忆，启动按上次状态恢复 | v13.6 新增 |
 | 已回退 | 成交封闸 `RegisterExitLegFill` / `exitInProgress` | 不在代码中 |
 | 已回退 | 价格护栏 `IsExitPriceSafe`（拒发"提交即成交"的腿） | 不在代码中 |
 | 已回退 | `CreateFreshOcoId()`（补腿强制新建 OCO ID） | 不在代码中 |
@@ -178,34 +179,47 @@ private string QuantitySyncKey(Order order)
 
 ---
 
-## 6. 代码位置速查（对应 v13.1）
+## 6. 代码位置速查（对应 v13.6）
 
 | 方法 | 近似行号 | 职责 |
 |---|---|---|
-| `Log` | 1879 | 面板日志 + Output 输出 |
-| `AllowOrderOperation` | 1920 | 全局限流（60 秒 20 次） |
-| `ProcessPositionSnapshot` | 2126 | 持仓快照总入口；周期切换、数量同步、补腿调度 |
-| `ProcessOrderUpdate` | 2266 | 订单事件入口；OCO 自愈登记、价格守护、价格捕获、TP1 自动保本排队、成交即撤 TP1 |
-| `HandleEntryOrderUpdate` | 2353 | 入场单终态可见性（Filled/Rejected/Cancelled） |
-| `ClearPendingEntry` | 2372 | 建仓失败时清 pendingEntryQuantity / pendingEntryOrder |
-| `CaptureConfirmedManagedPrice` | 2418 | 记录经纪商确认后的工作价（记忆价） |
-| `RunPriceGuard` | 2461 | 价格守护：改单后工作价偏离已确认价则纠正一次 |
-| `SynchronizeOwnedBracketQuantity` | 2526 | 只改数量，显式携带当前确认价；建仓成交中暂停 |
-| `SynchronizeTp1Quantity` | 2602 | TP1 数量只向下收敛（不得超过持仓） |
-| `ArmAutoBreakevenAfterTp1` | 2655 | TP1 成交后排 600 ms 自动保本 |
-| `ExecuteAutoBreakevenAfterTp1` | 2666 | 调用 `MoveStopToBreakeven(false, …)` 并记录结果 |
-| `CancelTp1AfterPositionClosed` | 2686 | SL/TP 吃干净仓位时立即撤 TP1 |
-| `MoveStopToBreakeven` | 1709 / 1715 | 面板入口 / 带 `allowLoosen` 的实现 |
-| `QuantitySyncKey` | 2762 | 尝试计数键（`OrderId`） |
-| `EnsureManagedBracketCoverage` | 2810 | 保护腿覆盖检查与补腿 |
-| `CancelAllOwnedBracketOrders` | 3004 | 只撤本实例订单（含 TP1） |
-| `HasActiveOurExitLegs` | 3033 | 是否仍有本实例活动订单 |
-| `IsOurOrder` | 3063 | 归属判定（订单名主键） |
-| `ResetManagedCycleState` | 3380 | 周期重置 |
-| `FinalizeManagedPositionFlat` | 3413 | 空仓确认后的收尾 |
-| `TryCreatePendingBracket` | 3425 | 待建 bracket 调度 |
-| `CreateInitialBracketOrders` | 3478 | 新持仓周期建立初始 SL/TP（+ TP1） |
-| `HandleFlatAllFilled` | 3666 | Flat All 成交后的全撤流程 |
+| `Log` | 2146 | 面板日志 + Output 输出 |
+| `AllowOrderOperation` | 2187 | 全局限流（60 秒 20 次） |
+| `ProcessPositionSnapshot` | 2393 | 持仓快照总入口；周期切换、数量同步、补腿调度 |
+| `ProcessOrderUpdate` | 2533 | 订单事件入口；OCO 自愈登记、价格守护、价格捕获、TP1 自动保本排队、成交即撤 TP1 |
+| `HandleEntryOrderUpdate` | 2620 | 入场单终态可见性（Filled/Rejected/Cancelled） |
+| `ClearPendingEntry` | 2639 | 建仓失败时清 pendingEntryQuantity / pendingEntryOrder |
+| `CaptureConfirmedManagedPrice` | 2685 | 记录经纪商确认后的工作价（记忆价） |
+| `RunPriceGuard` | 2728 | 价格守护：改单后工作价偏离已确认价则纠正一次 |
+| `SynchronizeOwnedBracketQuantity` | 2793 | 只改数量，显式携带当前确认价；建仓成交中暂停 |
+| `SynchronizeTp1Quantity` | 2869 | TP1 数量只向下收敛（不得超过持仓） |
+| `ArmAutoBreakevenAfterTp1` | 2922 | TP1 成交后排 600 ms 自动保本 |
+| `ExecuteAutoBreakevenAfterTp1` | 2933 | 调用 `MoveStopToBreakeven(false, …)` 并记录结果 |
+| `CancelTp1AfterPositionClosed` | 2953 | SL/TP 吃干净仓位时立即撤 TP1 |
+| `MoveStopToBreakeven` | 1976 / 1982 | 面板入口 / 带 `allowLoosen` 的实现 |
+| `QuantitySyncKey` | 3029 | 尝试计数键（`OrderId`） |
+| `EnsureManagedBracketCoverage` | 3077 | 保护腿覆盖检查与补腿 |
+| `CancelAllOwnedBracketOrders` | 3271 | 只撤本实例订单（含 TP1） |
+| `HasActiveOurExitLegs` | 3300 | 是否仍有本实例活动订单 |
+| `IsOurOrder` | 3330 | 归属判定（订单名主键） |
+| `ResetManagedCycleState` | 3748 | 周期重置 |
+| `FinalizeManagedPositionFlat` | 3781 | 空仓确认后的收尾 |
+| `TryCreatePendingBracket` | 3793 | 待建 bracket 调度 |
+| `CreateInitialBracketOrders` | 3846 | 新持仓周期建立初始 SL/TP（+ TP1） |
+| `HandleFlatAllFilled` | 4034 | Flat All 成交后的全撤流程 |
+
+**面板窗口位置（v13.6 新增）**
+
+| 方法 | 近似行号 | 职责 |
+|---|---|---|
+| `TryAutoOpenPanel` | 165 | 启动后按「上次开着」恢复窗口（Manager 未就绪最多重试 20 次） |
+| `OpenWindow` | 226 | 建窗并立即记录一次位置；取消待提交的「已关闭」 |
+| `ShouldReopen` | 244 | 读取 `WindowWasOpen` |
+| `ApplyPersistedPlacement` | 319 | 恢复位置/尺寸/最大化，并把标题栏夹回虚拟桌面 |
+| `PersistPlacement` | 358 | 用 `RestoreBounds` 落盘（500 ms 去抖，值未变不写） |
+| `CommitClosedState` | 442 | 延迟 1.5 秒写 `WindowWasOpen=false`；退出流程中跳过 |
+| `GetWindowPlacement` / `SaveWindowPlacement` | 3519 / 3532 | 服务层读写（与风险参数同文件、单一写入点） |
+| `LoadSettings` / `SaveSettings` | 3574 / 3663 | 解析与写入 `WindowLeft/Top/Width/Height/Maximized/WasOpen` |
 
 ---
 
@@ -388,4 +402,46 @@ private string QuantitySyncKey(Order order)
 因此不要把这两项当作待修缺陷重新提出，除非症状扩散到正常持仓阶段。
 
 
-_最后更新：2026-12-10，对应 v13.5（入场单终态可见、建仓失败清残留）；第 12 节已按用户决策更新处置结果。_
+## 13. 面板窗口：为什么 workspace 存不住它（v13.6）
+
+**现象**：把面板拖到指定位置 → 保存 workspace → 重启 → 窗口不见了，再打开也回到原来的尺寸。
+
+**根因（有实证，不是推测）**：
+
+| 检查 | 结果 |
+|---|---|
+| `workspaces\My.xml` 的 `<NTWindows>` 一级节点 | 只有 1 个：`Chart-86e7fc55…` |
+| 文件里 `<Class Assembly="NinjaTrader.Gui">` 登记的类型 | 只有 `NinjaTrader.Gui.Chart.Chart` |
+| 两个 workspace 文件匹配 "Position Manager" | **0 处** |
+
+NT8 的 workspace 按「可重建的窗口类」序列化，只覆盖它自己通过窗口工厂创建的窗口（Chart、SuperDOM 等）。`new PositionManagerWindow()` 出来的 `NTWindow` 不在这个集合里，保存时被跳过，恢复时也没有重建指令。而代码里唯一调用 `OpenWindow()` 的是菜单点击，`currentWindow` 是 `static`，进程结束即丢失 —— 所以既不会重建，位置也从未落盘（构造函数硬编码 `470×800`）。
+
+**v13.6 的处理**：
+
+1. 位置改由本 AddOn 自己持久化，写进同一个 settings 文件：
+   `WindowLeft/Top/Width/Height`、`WindowMaximized`、`WindowWasOpen`。
+2. 保存用 `RestoreBounds` 而不是 `Left/Top` —— 最大化状态下 `Left/Top` 是 -8 之类的虚拟值，用它会记错位置。
+3. 恢复时把标题栏夹回虚拟桌面范围，副屏拔掉后窗口不会跑到屏幕外。
+4. 启动后若 `WindowWasOpen=True`，在首个 ControlCenter 创建后自动重建（`TryAutoOpenPanel`，Manager 未就绪最多重试 20 次）。
+5. 「已关闭」延迟 1.5 秒提交，且 `State.Terminated` 会置 `shutdownInProgress` 拦掉这次提交 —— 否则 NT8 退出时关闭窗口会被误记成"用户关掉了面板"，下次启动就不再恢复。
+6. 位置本身在拖动/缩放停止 500 ms 后即落盘（去抖），不依赖退出时机；否则 Manager 先被 Dispose 时会丢写。
+
+**验证**：
+
+```
+[设置已载入] …
+[窗口位置已载入] Left=1180 Top=42 470x800 | 最大化=False | 上次开着=True
+[AddOn] 上次退出时面板处于打开状态，正在恢复窗口。
+[窗口位置] Left=1180 Top=42 470x800 | 最大化=False | 上次开着=True
+```
+
+把面板关掉再重启 NT8，`WindowWasOpen` 应变为 `False`，且不再出现「正在恢复窗口」。
+
+**已知边界**：
+
+- 关窗后 1.5 秒内就退出 NT8，会保留「开着」，下次仍会恢复（无害）。
+- 首次运行没有位置记录，用默认 470×800（未强制居中，行为与 v13.5 一致）。
+
+---
+
+_最后更新：2026-12-14，对应 v13.6（面板窗口位置持久化 + 启动恢复）；新增第 13 节，说明 NT8 workspace 不接管 AddOn 窗口的实证与处理方式。_

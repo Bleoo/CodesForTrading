@@ -17,7 +17,7 @@ using NinjaTrader.Gui.Tools;
 using NinjaTrader.NinjaScript;
 #endregion
 
-// Position Manager AddOn  ---  v13.5
+// Position Manager AddOn  ---  v13.6
 //
 // 设计原则（与 PositionSyncAndBE 一致，并把"保护"做到底）：
 //   A. 只有"从确认空仓 -> 新开仓"才计算一次初始 SL/TP。同一个持仓周期内，
@@ -77,6 +77,18 @@ using NinjaTrader.NinjaScript;
 //      修掉的缺陷：建仓失败后残留的下单量会污染下一次建仓（1 手持仓被挂上 3 手的保护单）。
 //   3. 不新增任何 CreateOrder / Submit / Cancel / Change 调用；SL、TP、TP1 的时序、数量、价格完全不变。
 //
+// v13.6 相对 v13.5 的改动（面板窗口位置记忆 + 启动恢复）：
+//   1. 根因：NT8 的 workspace 只序列化它自己用窗口工厂创建的窗口（workspaces\My.xml 的
+//      <NTWindows> 里只有 Chart 这类条目），AddOn 用代码 new 出来的 NTWindow 不在其中，
+//      保存 workspace 不会记录它，重启也没有重建指令 —— 表现为"放好位置、保存、重启就没了"。
+//   2. 窗口位置改由本 AddOn 自己持久化：Left/Top/Width/Height（用 RestoreBounds，最大化时
+//      也能取到正常态边界）+ 最大化标志 + 上次是否开着，写进同一个 settings 文件。
+//   3. 恢复时把标题栏夹回虚拟桌面范围：副屏被拔掉后旧坐标不会把窗口丢到屏幕外。
+//   4. 启动后若上次退出时面板是开着的，则在 ControlCenter 创建后自动重建窗口（只判断一次）。
+//   5. "已关闭"状态延迟 1.5 秒提交：NT8 退出时会关闭所有窗口，进程结束后该延迟任务不执行，
+//      因此不会被误写成"上次没开着"。位置本身在拖动/缩放停止 500 ms 后即落盘，不依赖退出时机。
+//   6. 不触碰订单逻辑：SL/TP/TP1 的建单、数量同步、补腿、价格守护完全不变。
+//
 // v13 相对上一版的改动：
 //   1. 删除面板上的 AUTO ORDER SAFETY（开关 + Resume 按钮）。手数同步恒定开启。
 //   2. 新增 bracketIssuedForCurrentPosition 闸门：一个持仓周期只允许创建一次初始
@@ -88,12 +100,14 @@ namespace NinjaTrader.NinjaScript.AddOns
 {
     public class PositionManagerAddOn : AddOnBase
     {
-        public const string BuildTag = "v13.5";
+        public const string BuildTag = "v13.6";
 
         public static PositionManagerService Manager { get; private set; }
 
         private NTMenuItem newMenuItem;
         private NTMenuItem positionManagerMenuItem;
+        private bool autoOpenHandled;
+        private int autoOpenAttempts;
 
         protected override void OnStateChange()
         {
@@ -104,6 +118,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
             else if (State == State.Active)
             {
+                PositionManagerWindow.ResetShutdownState();
+
                 if (Manager == null)
                     Manager = new PositionManagerService();
 
@@ -111,6 +127,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
             else if (State == State.Terminated)
             {
+                PositionManagerWindow.NotifyShutdown();
+
                 if (Manager != null)
                 {
                     Manager.Dispose();
@@ -137,6 +155,33 @@ namespace NinjaTrader.NinjaScript.AddOns
 
             newMenuItem.Items.Add(positionManagerMenuItem);
             positionManagerMenuItem.Click += OnPositionManagerMenuClick;
+
+            // AddOn 窗口不进 NT8 的 workspace 存档，重启后必须由本程序自己恢复。
+            TryAutoOpenPanel();
+        }
+
+        // 只在首个 ControlCenter 创建时判断一次。Manager 若尚未就绪则延后重试（上限 20 次），
+        // 避免因 AddOn 激活与窗口创建的顺序差异而丢掉自动恢复。
+        private void TryAutoOpenPanel()
+        {
+            if (autoOpenHandled)
+                return;
+
+            if (Manager == null)
+            {
+                if (autoOpenAttempts++ >= 20)
+                    return;
+
+                Core.Globals.RandomDispatcher.BeginInvoke(new Action(TryAutoOpenPanel), DispatcherPriority.ApplicationIdle);
+                return;
+            }
+
+            autoOpenHandled = true;
+            if (!PositionManagerWindow.ShouldReopen())
+                return;
+
+            Manager.Log("[AddOn] 上次退出时面板处于打开状态，正在恢复窗口。");
+            Core.Globals.RandomDispatcher.BeginInvoke(new Action(() => PositionManagerWindow.OpenWindow()));
         }
 
         protected override void OnWindowDestroyed(Window window)
@@ -164,9 +209,25 @@ namespace NinjaTrader.NinjaScript.AddOns
     public class PositionManagerWindow : NTWindow
     {
         private static PositionManagerWindow currentWindow;
+        private static DispatcherTimer closeCommitTimer;
+        private static bool shutdownInProgress;
+
+        // 「上次没开着」延迟提交：NT8 退出时会关闭所有窗口，而进程结束后该计时器不会执行，
+        // 因此正常关机不会被误判成"用户把面板关掉了"。
+        private const int CloseCommitDelayMs = 1500;
+
+        // 拖动/缩放时按去抖合并落盘，位置不依赖退出时机（避免 Manager 先被 Dispose 导致丢写）。
+        private const int PlacementSaveDebounceMs = 500;
+
+        private DispatcherTimer placementSaveTimer;
+        private bool restoreMaximized;
+        private string lastPersistedPlacement;
 
         public static void OpenWindow()
         {
+            CancelPendingCloseCommit();
+            shutdownInProgress = false;
+
             if (currentWindow != null)
             {
                 currentWindow.Activate();
@@ -175,12 +236,21 @@ namespace NinjaTrader.NinjaScript.AddOns
 
             PositionManagerWindow window = new PositionManagerWindow();
             currentWindow = window;
-            window.Closed += (s, e) =>
-            {
-                if (currentWindow == window)
-                    currentWindow = null;
-            };
             window.Show();
+            window.PersistPlacement(true, false);
+        }
+
+        // 启动时是否应自动恢复：只有"退出前是开着的"才恢复。
+        public static bool ShouldReopen()
+        {
+            PositionManagerService manager = PositionManagerAddOn.Manager;
+            if (manager == null)
+                return false;
+
+            double left, top, width, height;
+            bool maximized, wasOpen;
+            manager.GetWindowPlacement(out left, out top, out width, out height, out maximized, out wasOpen);
+            return wasOpen;
         }
 
         // NTWindow-derived AddOn windows require a public default constructor.
@@ -192,9 +262,200 @@ namespace NinjaTrader.NinjaScript.AddOns
             MinWidth = 420;
             MinHeight = 620;
 
+            ApplyPersistedPlacement();
+
             System.Windows.Controls.TabControl tabControl = new System.Windows.Controls.TabControl();
             tabControl.AddNTTabPage(new PositionManagerTab());
             Content = tabControl;
+
+            Closed += OnWindowClosed;
+            Loaded += OnWindowLoaded;
+            LocationChanged += OnPlacementChanged;
+            SizeChanged += OnPlacementChanged;
+            StateChanged += OnPlacementChanged;
+        }
+
+        private void OnWindowLoaded(object sender, RoutedEventArgs e)
+        {
+            if (!restoreMaximized)
+                return;
+
+            restoreMaximized = false;
+            WindowState = WindowState.Maximized;
+        }
+
+        private void OnWindowClosed(object sender, EventArgs e)
+        {
+            if (currentWindow == this)
+                currentWindow = null;
+
+            if (placementSaveTimer != null)
+            {
+                placementSaveTimer.Stop();
+                placementSaveTimer = null;
+            }
+
+            PersistPlacement(true, false);
+            ScheduleCloseCommit();
+        }
+
+        private void OnPlacementChanged(object sender, EventArgs e)
+        {
+            if (placementSaveTimer == null)
+            {
+                placementSaveTimer = new DispatcherTimer(DispatcherPriority.Background);
+                placementSaveTimer.Interval = TimeSpan.FromMilliseconds(PlacementSaveDebounceMs);
+                placementSaveTimer.Tick += (s, args) =>
+                {
+                    placementSaveTimer.Stop();
+                    PersistPlacement(true, true);
+                };
+            }
+
+            placementSaveTimer.Stop();
+            placementSaveTimer.Start();
+        }
+
+        private void ApplyPersistedPlacement()
+        {
+            PositionManagerService manager = PositionManagerAddOn.Manager;
+            if (manager == null)
+                return;
+
+            double left, top, width, height;
+            bool maximized, wasOpen;
+            if (!manager.GetWindowPlacement(out left, out top, out width, out height, out maximized, out wasOpen))
+                return;
+
+            if (width < MinWidth)
+                width = MinWidth;
+            if (height < MinHeight)
+                height = MinHeight;
+
+            // 副屏被拔掉后旧坐标会落在桌面之外：把标题栏夹回虚拟桌面，保证仍然可以拖动。
+            double virtualLeft = SystemParameters.VirtualScreenLeft;
+            double virtualTop = SystemParameters.VirtualScreenTop;
+            double virtualRight = virtualLeft + SystemParameters.VirtualScreenWidth;
+            double virtualBottom = virtualTop + SystemParameters.VirtualScreenHeight;
+
+            left = Math.Max(virtualLeft - width + 120, Math.Min(left, virtualRight - 120));
+            top = Math.Max(virtualTop, Math.Min(top, virtualBottom - 40));
+
+            WindowStartupLocation = WindowStartupLocation.Manual;
+            Left = left;
+            Top = top;
+            Width = width;
+            Height = height;
+
+            if (maximized)
+            {
+                restoreMaximized = true;
+                WindowState = WindowState.Maximized;
+            }
+        }
+
+        // 只在数值真正变化时落盘并打一行日志：拖拽过程由 500 ms 去抖合并成一次。
+        private void PersistPlacement(bool wasOpen, bool log)
+        {
+            PositionManagerService manager = PositionManagerAddOn.Manager;
+            if (manager == null)
+                return;
+
+            try
+            {
+                Rect bounds = RestoreBounds;
+                if (bounds.IsEmpty || double.IsNaN(bounds.Left) || double.IsNaN(bounds.Top) ||
+                    bounds.Width < 200 || bounds.Height < 200)
+                {
+                    if (log)
+                        manager.Log("[窗口位置] 当前边界不可用，本次不保存（窗口可能尚未完成布局）。");
+                    return;
+                }
+
+                // restoreMaximized 只在 Loaded 之前为真：Show() 后立刻保存时 WindowState
+                // 可能还没被应用，用它兜住，避免把"最大化"误写成普通状态。
+                bool maximized = WindowState == WindowState.Maximized || restoreMaximized;
+                string signature = string.Format(CultureInfo.InvariantCulture, "{0:F0}|{1:F0}|{2:F0}|{3:F0}|{4}|{5}",
+                    bounds.Left, bounds.Top, bounds.Width, bounds.Height, maximized, wasOpen);
+
+                bool changed = !string.Equals(signature, lastPersistedPlacement, StringComparison.Ordinal);
+                lastPersistedPlacement = signature;
+
+                manager.SaveWindowPlacement(bounds.Left, bounds.Top, bounds.Width, bounds.Height, maximized, wasOpen);
+
+                if (log && changed)
+                    manager.Log(string.Format(CultureInfo.InvariantCulture,
+                        "[窗口位置] Left={0:F0} Top={1:F0} {2:F0}x{3:F0} | 最大化={4} | 上次开着={5}",
+                        bounds.Left, bounds.Top, bounds.Width, bounds.Height, maximized, wasOpen));
+            }
+            catch (Exception ex)
+            {
+                if (log)
+                    manager.Log("[窗口位置保存失败] " + ex.Message);
+            }
+        }
+
+        private static void ScheduleCloseCommit()
+        {
+            CancelPendingCloseCommit();
+
+            DispatcherTimer timer = new DispatcherTimer(DispatcherPriority.Background);
+            timer.Interval = TimeSpan.FromMilliseconds(CloseCommitDelayMs);
+            timer.Tick += (s, e) =>
+            {
+                timer.Stop();
+                if (ReferenceEquals(closeCommitTimer, timer))
+                    closeCommitTimer = null;
+                CommitClosedState();
+            };
+            closeCommitTimer = timer;
+            timer.Start();
+        }
+
+        private static void CancelPendingCloseCommit()
+        {
+            if (closeCommitTimer == null)
+                return;
+
+            try
+            {
+                closeCommitTimer.Stop();
+            }
+            catch
+            {
+            }
+            closeCommitTimer = null;
+        }
+
+        // NT8 退出：设置退出标志并取消待提交的「已关闭」，避免正常关机被记成用户关窗。
+        public static void NotifyShutdown()
+        {
+            shutdownInProgress = true;
+            CancelPendingCloseCommit();
+        }
+
+        // AddOn 重新激活（同一进程内再次启用）时复位。
+        public static void ResetShutdownState()
+        {
+            shutdownInProgress = false;
+        }
+
+        // 只有窗口确实关着、且服务仍然存活、且不处于退出流程时才写「上次没开着」。
+        private static void CommitClosedState()
+        {
+            if (shutdownInProgress || currentWindow != null)
+                return;
+
+            PositionManagerService manager = PositionManagerAddOn.Manager;
+            if (manager == null)
+                return;
+
+            double left, top, width, height;
+            bool maximized, wasOpen;
+            if (!manager.GetWindowPlacement(out left, out top, out width, out height, out maximized, out wasOpen))
+                return;
+
+            manager.SaveWindowPlacement(left, top, width, height, maximized, false);
         }
     }
 
@@ -1304,6 +1565,14 @@ namespace NinjaTrader.NinjaScript.AddOns
         private double stopLossRiskAmount = 10.0;
         private double takeProfitTargetAmount = 20.0;
         private int breakevenOffsetTicks = 2;
+
+        // 面板窗口位置：与风险参数同文件、由本服务单点写入（AddOn 窗口不进 NT8 workspace 存档）。
+        private double windowLeft = double.NaN;
+        private double windowTop = double.NaN;
+        private double windowWidth = 470;
+        private double windowHeight = 800;
+        private bool windowMaximized;
+        private bool windowWasOpen;
 
         // 风险参数的持久化：写在 NinjaTrader 用户目录下，下次启动自动载入。
         private string settingsFilePath;
@@ -3245,6 +3514,58 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
         }
 
+        // ------------------------------------------------------------------
+        // 面板窗口位置持久化（AddOn 窗口不会进入 NT8 的 workspace 存档）
+        // ------------------------------------------------------------------
+        // 返回 false 表示从未记录过位置（首次运行或文件被删），窗口用默认尺寸居中。
+        public bool GetWindowPlacement(out double left, out double top, out double width, out double height,
+            out bool maximized, out bool wasOpen)
+        {
+            left = windowLeft;
+            top = windowTop;
+            width = windowWidth;
+            height = windowHeight;
+            maximized = windowMaximized;
+            wasOpen = windowWasOpen;
+            return !double.IsNaN(windowLeft) && !double.IsNaN(windowTop) &&
+                   !double.IsInfinity(windowLeft) && !double.IsInfinity(windowTop);
+        }
+
+        public void SaveWindowPlacement(double left, double top, double width, double height,
+            bool maximized, bool wasOpen)
+        {
+            try
+            {
+                if (double.IsNaN(left) || double.IsNaN(top) || double.IsInfinity(left) || double.IsInfinity(top))
+                    return;
+                if (double.IsNaN(width) || double.IsNaN(height) || width < 200 || height < 200)
+                    return;
+
+                bool changed = !AreClose(windowLeft, left) || !AreClose(windowTop, top) ||
+                               !AreClose(windowWidth, width) || !AreClose(windowHeight, height) ||
+                               windowMaximized != maximized || windowWasOpen != wasOpen;
+
+                windowLeft = left;
+                windowTop = top;
+                windowWidth = width;
+                windowHeight = height;
+                windowMaximized = maximized;
+                windowWasOpen = wasOpen;
+
+                if (changed)
+                    SaveSettings();
+            }
+            catch (Exception ex)
+            {
+                TryLogSafe("[窗口位置保存失败] " + ex.Message);
+            }
+        }
+
+        private static bool AreClose(double a, double b)
+        {
+            return Math.Abs(a - b) < 0.5;
+        }
+
         private static bool IsValidRiskSettings(double stopAmount, double targetAmount, int beOffsetTicks)
         {
             return stopAmount > 0 && stopAmount <= 100000 &&
@@ -3279,6 +3600,21 @@ namespace NinjaTrader.NinjaScript.AddOns
 
                     string key = line.Substring(0, separator).Trim();
                     string valueText = line.Substring(separator + 1).Trim();
+
+                    // 布尔键先处理：后面统一按数字解析，布尔值会在这里被拦下。
+                    if (key == "WindowMaximized" || key == "WindowWasOpen")
+                    {
+                        bool flag;
+                        if (!bool.TryParse(valueText, out flag))
+                            continue;
+
+                        if (key == "WindowMaximized")
+                            windowMaximized = flag;
+                        else
+                            windowWasOpen = flag;
+                        continue;
+                    }
+
                     double parsed;
                     if (!double.TryParse(valueText, NumberStyles.Float, CultureInfo.InvariantCulture, out parsed))
                         continue;
@@ -3289,6 +3625,14 @@ namespace NinjaTrader.NinjaScript.AddOns
                         target = parsed;
                     else if (key == "BreakevenOffsetTicks")
                         be = (int)Math.Round(parsed);
+                    else if (key == "WindowLeft")
+                        windowLeft = parsed;
+                    else if (key == "WindowTop")
+                        windowTop = parsed;
+                    else if (key == "WindowWidth")
+                        windowWidth = parsed;
+                    else if (key == "WindowHeight")
+                        windowHeight = parsed;
                 }
 
                 if (IsValidRiskSettings(stop, target, be))
@@ -3298,9 +3642,19 @@ namespace NinjaTrader.NinjaScript.AddOns
                     breakevenOffsetTicks = be;
                 }
 
+                if (windowWidth < 200 || windowHeight < 200)
+                {
+                    windowWidth = 470;
+                    windowHeight = 800;
+                }
+
                 lastSavedSettingsSignature = SettingsSignature();
                 TryLogSafe(string.Format("[设置已载入] Stop Loss=${0:F2} | Take Profit=${1:F2} | BE offset={2} ticks | 文件={3}",
                     stopLossRiskAmount, takeProfitTargetAmount, breakevenOffsetTicks, path));
+
+                if (!double.IsNaN(windowLeft) && !double.IsNaN(windowTop))
+                    TryLogSafe(string.Format("[窗口位置已载入] Left={0:F0} Top={1:F0} {2:F0}x{3:F0} | 最大化={4} | 上次开着={5}",
+                        windowLeft, windowTop, windowWidth, windowHeight, windowMaximized, windowWasOpen));
             }
             catch (Exception ex)
             {
@@ -3323,6 +3677,16 @@ namespace NinjaTrader.NinjaScript.AddOns
                 lines.Add("TakeProfitTargetAmount=" + takeProfitTargetAmount.ToString("0.##", CultureInfo.InvariantCulture));
                 lines.Add("BreakevenOffsetTicks=" + breakevenOffsetTicks.ToString(CultureInfo.InvariantCulture));
 
+                if (!double.IsNaN(windowLeft) && !double.IsNaN(windowTop))
+                {
+                    lines.Add("WindowLeft=" + windowLeft.ToString("0.###", CultureInfo.InvariantCulture));
+                    lines.Add("WindowTop=" + windowTop.ToString("0.###", CultureInfo.InvariantCulture));
+                }
+                lines.Add("WindowWidth=" + windowWidth.ToString("0.###", CultureInfo.InvariantCulture));
+                lines.Add("WindowHeight=" + windowHeight.ToString("0.###", CultureInfo.InvariantCulture));
+                lines.Add("WindowMaximized=" + (windowMaximized ? "True" : "False"));
+                lines.Add("WindowWasOpen=" + (windowWasOpen ? "True" : "False"));
+
                 File.WriteAllLines(path, lines.ToArray());
                 lastSavedSettingsSignature = signature;
             }
@@ -3336,7 +3700,13 @@ namespace NinjaTrader.NinjaScript.AddOns
         {
             return stopLossRiskAmount.ToString("0.###", CultureInfo.InvariantCulture) + "|" +
                    takeProfitTargetAmount.ToString("0.###", CultureInfo.InvariantCulture) + "|" +
-                   breakevenOffsetTicks.ToString(CultureInfo.InvariantCulture);
+                   breakevenOffsetTicks.ToString(CultureInfo.InvariantCulture) + "|" +
+                   windowLeft.ToString("0.###", CultureInfo.InvariantCulture) + "|" +
+                   windowTop.ToString("0.###", CultureInfo.InvariantCulture) + "|" +
+                   windowWidth.ToString("0.###", CultureInfo.InvariantCulture) + "|" +
+                   windowHeight.ToString("0.###", CultureInfo.InvariantCulture) + "|" +
+                   (windowMaximized ? "1" : "0") + "|" +
+                   (windowWasOpen ? "1" : "0");
         }
 
         private string ResolveSettingsPath()
