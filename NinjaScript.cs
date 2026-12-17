@@ -17,7 +17,7 @@ using NinjaTrader.Gui.Tools;
 using NinjaTrader.NinjaScript;
 #endregion
 
-// Position Manager AddOn  ---  v13.6
+// Position Manager AddOn  ---  v13.7
 //
 // 设计原则（与 PositionSyncAndBE 一致，并把"保护"做到底）：
 //   A. 只有"从确认空仓 -> 新开仓"才计算一次初始 SL/TP。同一个持仓周期内，
@@ -89,6 +89,17 @@ using NinjaTrader.NinjaScript;
 //      因此不会被误写成"上次没开着"。位置本身在拖动/缩放停止 500 ms 后即落盘，不依赖退出时机。
 //   6. 不触碰订单逻辑：SL/TP/TP1 的建单、数量同步、补腿、价格守护完全不变。
 //
+// v13.7 相对 v13.6 的改动（全局关闭自动补腿）：
+//   1. 新增常量 AutoRepairMissingLegsEnabled = false。保护腿（SL/TP）只在建仓时由
+//      CreateInitialBracketOrders 创建一次；此后任何时点某条腿缺失都不再自动重建。
+//   2. EnsureManagedBracketCoverage 仍做价格/状态登记（保留既有副作用），但 needStop /
+//      needTarget 被强制为 false，不再 CreateOrder / Submit。日志只提示一次「[保护腿缺失]」。
+//   3. 腿的缺失提示有静默窗口（ExitFillQuietMs = 2000ms）：退出腿 Filled 后立即进入终态，
+//      期间不把"腿已终态"误报为"腿缺失"，平仓瞬间也绝不发起任何新单。
+//   4. 消除 12-14 / 12-16 两次卡死的触发条件：平仓成交瞬间不再出现复用同一 OCO ID 的补腿单
+//      与 NT8 的 OCO 联动撤单并发。
+//   5. 其余逻辑不变：建仓创建两条腿（+TP1）、数量同步、Move to BE、TP1 自动保本、Flat All。
+//
 // v13 相对上一版的改动：
 //   1. 删除面板上的 AUTO ORDER SAFETY（开关 + Resume 按钮）。手数同步恒定开启。
 //   2. 新增 bracketIssuedForCurrentPosition 闸门：一个持仓周期只允许创建一次初始
@@ -100,7 +111,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 {
     public class PositionManagerAddOn : AddOnBase
     {
-        public const string BuildTag = "v13.6";
+        public const string BuildTag = "v13.7";
 
         public static PositionManagerService Manager { get; private set; }
 
@@ -1550,6 +1561,13 @@ namespace NinjaTrader.NinjaScript.AddOns
         // 避免在"仓位已平、快照仍是旧数量"的窗口里把止损设到错误的一侧。
         private const int AutoBreakevenDelayMs = 600;
 
+        // 自动补腿总开关（v13.7 起关闭）：保护腿只在建仓时创建一次；之后缺失不自动重建。
+        // 原因：平仓腿成交瞬间 NT8 会联动撤另一腿，此时补腿会用同一 OCO ID 再提交，
+        // 与 NT8 的 OCO 处理并发冲突（曾导致订单引擎卡死、进程 AppHang）。
+        private const bool AutoRepairMissingLegsEnabled = false;
+        // 退出腿刚成交后的静默窗口：期间不把"腿已进入终态"误报成"腿缺失"。
+        private const int ExitFillQuietMs = 2000;
+
         private readonly Dispatcher dispatcher;
         private readonly DispatcherTimer watchdog;
         private readonly Queue<string> recentLogs = new Queue<string>();
@@ -1642,6 +1660,10 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         private bool stopLegRepairBlocked;
         private bool targetLegRepairBlocked;
+        private DateTime lastExitFillUtc = DateTime.MinValue;
+        private DateTime lastBracketSubmitUtc = DateTime.MinValue;
+        private bool missingStopLoggedForCycle;
+        private bool missingTargetLoggedForCycle;
         private bool otherStopHandledLogged;
         private bool otherTargetHandledLogged;
         private string lastLoggedPositionSignature = string.Empty;
@@ -2586,6 +2608,11 @@ namespace NinjaTrader.NinjaScript.AddOns
 
             CaptureConfirmedManagedPrice(order);
 
+            // 退出腿进入 Filled：记录时间戳（静默窗口内不把"腿已终态"误报成"腿缺失"）。
+            if (order.OrderState == OrderState.Filled &&
+                (order.Name == stopOrderName || order.Name == targetOrderName || order.Name == tp1OrderName))
+                lastExitFillUtc = DateTime.Now;
+
             // TP1 成交 → 排队自动保本（延迟执行，见 ArmAutoBreakevenAfterTp1）。
             if (order.Name == tp1OrderName && order.OrderState == OrderState.Filled)
                 ArmAutoBreakevenAfterTp1();
@@ -3189,6 +3216,35 @@ namespace NinjaTrader.NinjaScript.AddOns
             bool needStop = liveStop == null && !stopInTransition && !stopLegRepairBlocked && !otherStopExists;
             bool needTarget = liveTarget == null && !targetInTransition && !targetLegRepairBlocked && !otherTargetExists;
 
+            // 自动补腿已禁用（v13.7）：建仓时创建的两条腿是唯一来源，此后缺腿只提示，不创建、不提交任何订单。
+            // 这一条同时保证"平仓腿成交瞬间"不会再有我们的新单与 NT8 的 OCO 联动撤单并发。
+            if (!AutoRepairMissingLegsEnabled)
+            {
+                DateTime now = DateTime.Now;
+                // 两段静默：① 退出腿刚成交（腿已进入终态，不是"缺失"）；② 刚提交建仓 bracket（单还没进活动列表）。
+                bool quietWindow =
+                    (lastExitFillUtc != DateTime.MinValue && (now - lastExitFillUtc).TotalMilliseconds < ExitFillQuietMs) ||
+                    (lastBracketSubmitUtc != DateTime.MinValue && (now - lastBracketSubmitUtc).TotalMilliseconds < ExitFillQuietMs);
+
+                if (needStop && !missingStopLoggedForCycle && !quietWindow)
+                {
+                    missingStopLoggedForCycle = true;
+                    Log(string.Format("[保护腿缺失] 止损腿不在活动订单中（原因={0} | 持仓数量={1}）。"
+                        + "自动补腿已禁用，不会自动重建；如仍需止损，请在 Orders 标签人工处理。",
+                        reason, positionQuantity));
+                }
+                if (needTarget && !missingTargetLoggedForCycle && !quietWindow)
+                {
+                    missingTargetLoggedForCycle = true;
+                    Log(string.Format("[保护腿缺失] 止盈腿不在活动订单中（原因={0} | 持仓数量={1}）。"
+                        + "自动补腿已禁用，不会自动重建；如仍需止盈，请在 Orders 标签人工处理。",
+                        reason, positionQuantity));
+                }
+
+                needStop = false;
+                needTarget = false;
+            }
+
             if (liveStop == null && otherStopExists && !otherStopHandledLogged)
             {
                 otherStopHandledLogged = true;
@@ -3775,6 +3831,9 @@ namespace NinjaTrader.NinjaScript.AddOns
             targetLegRepairBlocked = false;
             otherStopHandledLogged = false;
             otherTargetHandledLogged = false;
+            lastExitFillUtc = DateTime.MinValue;
+            missingStopLoggedForCycle = false;
+            missingTargetLoggedForCycle = false;
             pendingBracketWaitStartedUtc = DateTime.MinValue;
             pendingBracketWaitLogged = false;
             lastQuantityMismatchKey = string.Empty;
@@ -3969,11 +4028,15 @@ namespace NinjaTrader.NinjaScript.AddOns
                 targetLegRepairBlocked = false;
                 otherStopHandledLogged = false;
                 otherTargetHandledLogged = false;
+                missingStopLoggedForCycle = false;
+                missingTargetLoggedForCycle = false;
+                lastExitFillUtc = DateTime.MinValue;
                 quantitySyncStates.Clear();
 
                 List<Order> bracketBatch = new List<Order> { stop, target };
                 if (tp1 != null)
                     bracketBatch.Add(tp1);
+                lastBracketSubmitUtc = DateTime.Now;
                 account.Submit(bracketBatch.ToArray());
 
                 if (tp1 != null)
