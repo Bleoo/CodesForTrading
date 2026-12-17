@@ -4,7 +4,7 @@
 
 所有结论均以本仓库 `NinjaScript.cs` 的实际运行日志为依据，日志片段来自真实成交（MNQ，PAAPEX / Rithmic 通道）。
 
-> **版本对应**：本文对应代码基线 `14dcdde` + `v13.7`（TP1 第一止盈、TP1 成交后自动保本、Move to BE 按字面执行、按下单数量建仓、入场单可观测、面板窗口位置持久化与启动恢复、**自动补腿全局关闭**）。行号为当前版本的近似值，改动后请用方法名检索。
+> **版本对应**：本文对应代码基线 `14dcdde` + `v13.8`（TP1 第一止盈、TP1 成交后自动保本、Move to BE 按字面执行、按下单数量建仓、入场单可观测、面板窗口位置持久化与启动恢复、**自动补腿全局关闭**、**Move to BE 刷新止盈期望价**）。行号为当前版本的近似值，改动后请用方法名检索。
 > 文中凡标注「已回退」的设计，指 2026-12-10 曾被实现、随后按用户要求整体回退的方案，仅作知识保留，**不在当前代码中**。
 
 ---
@@ -25,6 +25,7 @@
 | 已实现 | 入场单终态可见（成交/被拒/被撤）+ 建仓失败清残留 | v13.5 新增 |
 | 已实现 | 面板窗口位置/尺寸/最大化记忆，启动按上次状态恢复 | v13.6 新增 |
 | 已实现 | **自动补腿全局关闭**：保护腿只在建仓时创建；缺失只提示不重建 | v13.7 变更 |
+| 已实现 | Move to BE 时刷新止盈期望价（不再把手动改过的止盈价改回开仓价） | v13.8 修复 |
 | 已回退 | 成交封闸 `RegisterExitLegFill` / `exitInProgress` | 不在代码中 |
 | 已回退 | 价格护栏 `IsExitPriceSafe`（拒发"提交即成交"的腿） | 不在代码中 |
 | 已回退 | `CreateFreshOcoId()`（补腿强制新建 OCO ID） | 不在代码中 |
@@ -180,56 +181,56 @@ private string QuantitySyncKey(Order order)
 
 ---
 
-## 6. 代码位置速查（对应 v13.7）
+## 6. 代码位置速查（对应 v13.8）
 
 | 方法 | 近似行号 | 职责 |
 |---|---|---|
-| `Log` | 2170 | 面板日志 + Output 输出 |
-| `AllowOrderOperation` | 2211 | 全局限流（60 秒 20 次） |
-| `ProcessPositionSnapshot` | 2417 | 持仓快照总入口；周期切换、数量同步、补腿调度 |
-| `ProcessOrderUpdate` | 2557 | 订单事件入口；OCO 自愈登记、价格守护、价格捕获、TP1 自动保本排队、成交即撤 TP1、退出腿成交时间戳 |
-| `HandleEntryOrderUpdate` | 2649 | 入场单终态可见性（Filled/Rejected/Cancelled） |
-| `ClearPendingEntry` | 2668 | 建仓失败时清 pendingEntryQuantity / pendingEntryOrder |
-| `CaptureConfirmedManagedPrice` | 2714 | 记录经纪商确认后的工作价（记忆价） |
-| `RunPriceGuard` | 2757 | 价格守护：改单后工作价偏离已确认价则纠正一次 |
-| `SynchronizeOwnedBracketQuantity` | 2822 | 只改数量，显式携带当前确认价；建仓成交中暂停 |
-| `SynchronizeTp1Quantity` | 2898 | TP1 数量只向下收敛（不得超过持仓） |
-| `ArmAutoBreakevenAfterTp1` | 2951 | TP1 成交后排 600 ms 自动保本 |
-| `ExecuteAutoBreakevenAfterTp1` | 2962 | 调用 `MoveStopToBreakeven(false, …)` 并记录结果 |
-| `CancelTp1AfterPositionClosed` | 2982 | SL/TP 吃干净仓位时立即撤 TP1 |
-| `MoveStopToBreakeven` | 2000 / 2006 | 面板入口 / 带 `allowLoosen` 的实现 |
-| `QuantitySyncKey` | 3058 | 尝试计数键（`OrderId`） |
-| `EnsureManagedBracketCoverage` | 3106 | 保护腿覆盖检查；**v13.7 起补腿分支被常量关闭**，只做价格登记与缺失提示 |
-| `CancelAllOwnedBracketOrders` | 3329 | 只撤本实例订单（含 TP1） |
-| `HasActiveOurExitLegs` | 3358 | 是否仍有本实例活动订单 |
-| `IsOurOrder` | 3388 | 归属判定（订单名主键） |
-| `ResetManagedCycleState` | 3806 | 周期重置 |
-| `FinalizeManagedPositionFlat` | 3842 | 空仓确认后的收尾 |
-| `TryCreatePendingBracket` | 3854 | 待建 bracket 调度 |
-| `CreateInitialBracketOrders` | 3907 | 新持仓周期建立初始 SL/TP（+ TP1）—— 现在**唯一**的创建腿的地方 |
-| `HandleFlatAllFilled` | 4099 | Flat All 成交后的全撤流程 |
+| `Log` | 2190 | 面板日志 + Output 输出 |
+| `AllowOrderOperation` | 2231 | 全局限流（60 秒 20 次） |
+| `ProcessPositionSnapshot` | 2437 | 持仓快照总入口；周期切换、数量同步、补腿调度 |
+| `ProcessOrderUpdate` | 2577 | 订单事件入口；OCO 自愈登记、价格守护、价格捕获、TP1 自动保本排队、成交即撤 TP1、退出腿成交时间戳 |
+| `HandleEntryOrderUpdate` | 2669 | 入场单终态可见性（Filled/Rejected/Cancelled） |
+| `ClearPendingEntry` | 2688 | 建仓失败时清 pendingEntryQuantity / pendingEntryOrder |
+| `CaptureConfirmedManagedPrice` | 2734 | 记录经纪商确认后的工作价（记忆价） |
+| `RunPriceGuard` | 2777 | 价格守护：改单后工作价偏离已确认价则纠正一次 |
+| `SynchronizeOwnedBracketQuantity` | 2842 | 只改数量，显式携带当前确认价；建仓成交中暂停 |
+| `SynchronizeTp1Quantity` | 2918 | TP1 数量只向下收敛（不得超过持仓） |
+| `ArmAutoBreakevenAfterTp1` | 2971 | TP1 成交后排 600 ms 自动保本 |
+| `ExecuteAutoBreakevenAfterTp1` | 2982 | 调用 `MoveStopToBreakeven(false, …)` 并记录结果 |
+| `CancelTp1AfterPositionClosed` | 3002 | SL/TP 吃干净仓位时立即撤 TP1 |
+| `MoveStopToBreakeven` | 2010 / 2016 | 面板入口 / 带 `allowLoosen` 的实现 |
+| `QuantitySyncKey` | 3078 | 尝试计数键（`OrderId`） |
+| `EnsureManagedBracketCoverage` | 3126 | 保护腿覆盖检查；**v13.7 起补腿分支被常量关闭**，只做价格登记与缺失提示 |
+| `CancelAllOwnedBracketOrders` | 3349 | 只撤本实例订单（含 TP1） |
+| `HasActiveOurExitLegs` | 3378 | 是否仍有本实例活动订单 |
+| `IsOurOrder` | 3408 | 归属判定（订单名主键） |
+| `ResetManagedCycleState` | 3826 | 周期重置 |
+| `FinalizeManagedPositionFlat` | 3862 | 空仓确认后的收尾 |
+| `TryCreatePendingBracket` | 3874 | 待建 bracket 调度 |
+| `CreateInitialBracketOrders` | 3927 | 新持仓周期建立初始 SL/TP（+ TP1）—— 现在**唯一**的创建腿的地方 |
+| `HandleFlatAllFilled` | 4119 | Flat All 成交后的全撤流程 |
 
 **自动补腿开关（v13.7）**
 
 | 项 | 值 / 位置 | 说明 |
 |---|---|---|
-| `AutoRepairMissingLegsEnabled` | `false`，1567 行 | 置 `true` 可恢复旧补腿行为（不推荐：见第 14 节） |
-| `ExitFillQuietMs` | 2000，1569 行 | 退出腿刚成交 / 刚提交建仓的两个 2 秒静默窗（避免误报「保护腿缺失」） |
-| `lastExitFillUtc` | 2614 赋值 | 任一退出腿 `Filled` 时记录 |
-| `lastBracketSubmitUtc` | 4039 赋值 | 建仓 bracket 提交时记录 |
+| `AutoRepairMissingLegsEnabled` | `false`，1577 行 | 置 `true` 可恢复旧补腿行为（不推荐：见第 14 节） |
+| `ExitFillQuietMs` | 2000，1579 行 | 退出腿刚成交 / 刚提交建仓的两个 2 秒静默窗（避免误报「保护腿缺失」） |
+| `lastExitFillUtc` | 2634 赋值 | 任一退出腿 `Filled` 时记录 |
+| `lastBracketSubmitUtc` | 4059 赋值 | 建仓 bracket 提交时记录 |
 
 **面板窗口位置（v13.6）**
 
 | 方法 | 近似行号 | 职责 |
 |---|---|---|
-| `TryAutoOpenPanel` | 176 | 启动后按「上次开着」恢复窗口（Manager 未就绪最多重试 20 次） |
-| `OpenWindow` | 237 | 建窗并立即记录一次位置；取消待提交的「已关闭」 |
-| `ShouldReopen` | 255 | 读取 `WindowWasOpen` |
-| `ApplyPersistedPlacement` | 330 | 恢复位置/尺寸/最大化，并把标题栏夹回虚拟桌面 |
-| `PersistPlacement` | 369 | 用 `RestoreBounds` 落盘（500 ms 去抖，值未变不写） |
-| `CommitClosedState` | 455 | 延迟 1.5 秒写 `WindowWasOpen=false`；退出流程中跳过 |
-| `GetWindowPlacement` / `SaveWindowPlacement` | 3577 / 3590 | 服务层读写（与风险参数同文件、单一写入点） |
-| `LoadSettings` / `SaveSettings` | 3632 / 3721 | 解析与写入 `WindowLeft/Top/Width/Height/Maximized/WasOpen` |
+| `TryAutoOpenPanel` | 186 | 启动后按「上次开着」恢复窗口（Manager 未就绪最多重试 20 次） |
+| `OpenWindow` | 247 | 建窗并立即记录一次位置；取消待提交的「已关闭」 |
+| `ShouldReopen` | 265 | 读取 `WindowWasOpen` |
+| `ApplyPersistedPlacement` | 340 | 恢复位置/尺寸/最大化，并把标题栏夹回虚拟桌面 |
+| `PersistPlacement` | 379 | 用 `RestoreBounds` 落盘（500 ms 去抖，值未变不写） |
+| `CommitClosedState` | 465 | 延迟 1.5 秒写 `WindowWasOpen=false`；退出流程中跳过 |
+| `GetWindowPlacement` / `SaveWindowPlacement` | 3597 / 3610 | 服务层读写（与风险参数同文件、单一写入点） |
+| `LoadSettings` / `SaveSettings` | 3652 / 3741 | 解析与写入 `WindowLeft/Top/Width/Height/Maximized/WasOpen` |
 
 ---
 
@@ -498,4 +499,41 @@ NT8 的 workspace 按「可重建的窗口类」序列化，只覆盖它自己�
 
 ---
 
-_最后更新：2026-12-17，对应 v13.7（自动补腿全局关闭）；新增第 14 节记录 12-14 / 12-16 卡死的 trace/事件日志证据、开关与静默窗设计。_
+## 15. v13.8：Move to BE 误把手动改过的止盈价改回开仓价
+
+### 现象（用户实测 2026-12-17 19:27）
+
+1. 19:27:32 用户手动把止盈从 27039 拖到 **27013.25**（TP 进入 Working，Limit=27013.25，正常）。
+2. 19:27:40.747 点 **Move to BE**（止损推到 26989.25）。
+3. 同一毫秒日志：`[价格守护] PM356430F0TP 的工作价 27013.25 与数量同步前的已确认价 27039 不一致` → `已提交价格恢复改单：TP -> 27039` → 止盈腿被改回开仓价。
+
+### 根因
+
+`MoveStopToBreakeven()` 提交止损改单后只做了：
+
+```csharp
+expectedStopPrice = targetStopPrice;
+ArmPriceGuard();     // 开启 4 秒价格守护窗口
+```
+
+但 **没有刷新 `expectedTargetPrice`**。该字段只在这两处赋值：
+
+- `CreateInitialBracketOrders()`：建仓时写入初始止盈价（本例 27039）；
+- `SnapshotExpectedPricesForGuard()`：只在 `SynchronizeOwnedBracketQuantity()`（数量同步）时调用。
+
+本例没有数量同步，所以 `expectedTargetPrice` 仍是 27039。守护窗口一开，`EnsureManagedBracketCoverage()` 遍历到 Working 的 TP（实际 27013.25）→ `RunPriceGuard()` 判为"与已确认价不一致" → 用 `account.Change` 把 TP 改回 27039。
+
+> 注意区分两个字段：`managedTargetPrice` 会被 `EnsureManagedBracketCoverage` 用实盘价静默刷新（所以当时是 27013.25），但守护读的是 `expectedTargetPrice`（仍是旧值）。
+
+### 修复（v13.8）
+
+`MoveStopToBreakeven()` 在 `ArmPriceGuard()` 之前刷新止盈期望价：
+
+- `FindOurLeg(targetOrderName, side)` 有活动止盈腿 → `expectedTargetPrice = RoundToTick(腿的 LimitPrice)`（当前实盘工作价）；
+- 没有活动腿 → 退回 `managedTargetPrice`。
+
+其余逻辑未动：止损目标价、数量、护栏、日志。修复后同一场景：`expectedTargetPrice = 27013.25`，守护只校验止损改单本身，不会再碰手动改过的止盈价。
+
+---
+
+_最后更新：2026-12-17，对应 v13.8（Move to BE 刷新止盈期望价）；新增第 15 节记录误改止盈价的根因与修复，第 6 节行号同步刷新。_

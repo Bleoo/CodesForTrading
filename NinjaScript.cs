@@ -17,7 +17,7 @@ using NinjaTrader.Gui.Tools;
 using NinjaTrader.NinjaScript;
 #endregion
 
-// Position Manager AddOn  ---  v13.7
+// Position Manager AddOn  ---  v13.8
 //
 // 设计原则（与 PositionSyncAndBE 一致，并把"保护"做到底）：
 //   A. 只有"从确认空仓 -> 新开仓"才计算一次初始 SL/TP。同一个持仓周期内，
@@ -100,6 +100,16 @@ using NinjaTrader.NinjaScript;
 //      与 NT8 的 OCO 联动撤单并发。
 //   5. 其余逻辑不变：建仓创建两条腿（+TP1）、数量同步、Move to BE、TP1 自动保本、Flat All。
 //
+// v13.8 相对 v13.7 的改动（Move to BE 时刷新止盈的期望价）：
+//   1. 缺陷：MoveStopToBreakeven 只设了 expectedStopPrice 就 ArmPriceGuard()，没刷新
+//      expectedTargetPrice。该值还停留在建仓时的初始止盈价；若用户手动改过止盈价，
+//      守护窗口（4 秒）内下一次 TP 订单事件（SL 改单的 ChangePending 快照等）会被
+//      RunPriceGuard 判为"不一致"，把止盈价改回开仓旧价（19:27:40 事故）。
+//   2. 修复：ArmPriceGuard 前用 FindOurLeg(targetOrderName, side) 的实盘 LimitPrice
+//      刷新 expectedTargetPrice（无活动腿时退回 managedTargetPrice），守护只保护止损改单、
+//      不再误伤手动修改的止盈价。
+//   3. 不改动其它逻辑：Move to BE 的止损目标价、数量、守卫护栏全部不变。
+//
 // v13 相对上一版的改动：
 //   1. 删除面板上的 AUTO ORDER SAFETY（开关 + Resume 按钮）。手数同步恒定开启。
 //   2. 新增 bracketIssuedForCurrentPosition 闸门：一个持仓周期只允许创建一次初始
@@ -111,7 +121,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 {
     public class PositionManagerAddOn : AddOnBase
     {
-        public const string BuildTag = "v13.7";
+        public const string BuildTag = "v13.8";
 
         public static PositionManagerService Manager { get; private set; }
 
@@ -2122,6 +2132,16 @@ namespace NinjaTrader.NinjaScript.AddOns
 
                 // 不改写 managedStopPrice：等账户确认后再由 CaptureConfirmedManagedPrice 记录新价。
                 // 若改单被拒，记忆价仍是旧的真实工作价，不会去和经纪商互相覆盖。
+
+                // 同时把止盈腿的"期望价"刷新为它当前实盘工作价。
+                // 若沿用旧值（建仓时的初始止盈价），接下来 4 秒守护窗口内任何一次 TP 订单事件
+                // 都会被判成"与已确认价不一致"，把用户手动改过的止盈价改回开仓价（v13.8 修复）。
+                Order liveTargetLeg = FindOurLeg(targetOrderName, side);
+                if (liveTargetLeg != null && IsValidPrice(liveTargetLeg.LimitPrice))
+                    expectedTargetPrice = RoundToTick(liveTargetLeg.LimitPrice);
+                else if (IsValidPrice(managedTargetPrice))
+                    expectedTargetPrice = managedTargetPrice;
+
                 expectedStopPrice = targetStopPrice;
                 ArmPriceGuard();
                 message = string.Format("已提交 {0} 张止损改单，目标价={1}；只修改 StopPrice，不改变数量和止盈价格。等待账户确认。",
