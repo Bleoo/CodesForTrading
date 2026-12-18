@@ -17,7 +17,7 @@ using NinjaTrader.Gui.Tools;
 using NinjaTrader.NinjaScript;
 #endregion
 
-// Position Manager AddOn  ---  v13.8
+// Position Manager AddOn  ---  v13.9
 //
 // 设计原则（与 PositionSyncAndBE 一致，并把"保护"做到底）：
 //   A. 只有"从确认空仓 -> 新开仓"才计算一次初始 SL/TP。同一个持仓周期内，
@@ -110,6 +110,18 @@ using NinjaTrader.NinjaScript;
 //      不再误伤手动修改的止盈价。
 //   3. 不改动其它逻辑：Move to BE 的止损目标价、数量、守卫护栏全部不变。
 //
+// v13.9 相对 v13.8 的改动（面板信息增强：预计盈亏 / PnL / 选择器并排）：
+//   1. 仓位行去掉 "Avg" 显示，改为 "方向 手数  |  PnL: 金额"：PnL 为按立刻平仓价计算的浮动盈亏
+//      （Long 用 Bid / Short 用 Ask；空仓显示 $0；有持仓但行情未就绪显示 --）。
+//   2. 订单信息每行末尾追加"该腿全部成交时的预计盈亏"：SL 通常为负（红），TP/TP1 为正（绿）；
+//      金额 = 剩余手数 × (出场价-均价)/TickSize × 易手Tick价值，方向按当前持仓方向取符号。
+//   3. 金额格式统一带 $、正数不加 + 号、最多两位小数并去尾零（$100 / -$37.5 / $0）。
+//   4. 颜色：亏损=红、盈利=绿（用户明确指定，与红涨绿跌相反）；Tone 由符号决定。
+//   5. 数值随仓位/订单价格变化即时刷新（现有快照链路）；PnL 额外随 Bid/Ask 刷新，
+//      OnMarketDataUpdate 触发节流刷新（≤5 次/秒，仅持仓且面板已订阅时）。
+//   6. Account 与 Instrument 选择器改为同一排两列（长说明移入 ToolTip），节省一行高度。
+//   7. 不触碰任何订单逻辑：不新增 CreateOrder/Submit/Cancel/Change。
+//
 // v13 相对上一版的改动：
 //   1. 删除面板上的 AUTO ORDER SAFETY（开关 + Resume 按钮）。手数同步恒定开启。
 //   2. 新增 bracketIssuedForCurrentPosition 闸门：一个持仓周期只允许创建一次初始
@@ -121,7 +133,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 {
     public class PositionManagerAddOn : AddOnBase
     {
-        public const string BuildTag = "v13.8";
+        public const string BuildTag = "v13.9";
 
         public static PositionManagerService Manager { get; private set; }
 
@@ -512,6 +524,26 @@ namespace NinjaTrader.NinjaScript.AddOns
         private bool configuringFromUi;
         private Instrument linkedInstrument;
 
+        // v13.9：盈亏颜色。按用户指定：亏损/负数红色，盈利/正数绿色（与截图中红跌绿涨的美式配色一致）。
+        private static readonly Brush PnlLossBrush = CreatePnlBrush(0xF2, 0x5C, 0x5C);
+        private static readonly Brush PnlProfitBrush = CreatePnlBrush(0x35, 0xC7, 0x59);
+
+        private static Brush CreatePnlBrush(byte r, byte g, byte b)
+        {
+            SolidColorBrush brush = new SolidColorBrush(Color.FromRgb(r, g, b));
+            brush.Freeze();
+            return brush;
+        }
+
+        private static Brush PnlToneBrush(int tone)
+        {
+            if (tone > 0)
+                return PnlProfitBrush;
+            if (tone < 0)
+                return PnlLossBrush;
+            return null;
+        }
+
         // IInstrumentProvider is the NinjaTrader window-linking contract.
         public Instrument Instrument
         {
@@ -572,24 +604,41 @@ namespace NinjaTrader.NinjaScript.AddOns
             };
             root.Children.Add(title);
 
-            root.Children.Add(MakeLabel("Account"));
+            // Account 与 Instrument 并排（v13.9）：两列各自"标签在上、选择器在下"；
+            // 原 Instrument 长说明移入 ToolTip，节省一整行高度。
+            Grid selectorGrid = new Grid { Margin = new Thickness(0, 2, 0, 6) };
+            selectorGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            selectorGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
+            selectorGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            StackPanel accountColumn = new StackPanel { Orientation = Orientation.Vertical };
+            accountColumn.Children.Add(MakeLabel("Account"));
             accountSelector = new AccountSelector
             {
                 Height = 28,
-                Margin = new Thickness(0, 2, 0, 8)
+                Margin = new Thickness(0, 2, 0, 0)
             };
             accountSelector.ToolTip = "选择要自动监控和交易的账户。账户选择会自动应用，无需 Start Monitoring。";
-            root.Children.Add(accountSelector);
+            accountColumn.Children.Add(accountSelector);
+            Grid.SetColumn(accountColumn, 0);
+            selectorGrid.Children.Add(accountColumn);
 
-            root.Children.Add(MakeLabel("Instrument (use the window link color to sync with other NinjaTrader windows)"));
+            StackPanel instrumentColumn = new StackPanel { Orientation = Orientation.Vertical };
+            TextBlock instrumentLabel = MakeLabel("Instrument");
+            instrumentLabel.ToolTip = "Instrument (use the window link color to sync with other NinjaTrader windows)";
+            instrumentColumn.Children.Add(instrumentLabel);
             instrumentSelector = new InstrumentSelector
             {
-                Height = 30,
-                Margin = new Thickness(0, 2, 0, 8),
+                Height = 28,
+                Margin = new Thickness(0, 2, 0, 0),
                 LastUsedGroup = "PositionManagerAddOn"
             };
             instrumentSelector.ToolTip = "使用窗口标题栏的 Instrument Link 颜色，与 Chart、SuperDOM、Order Entry 等窗口联动。";
-            root.Children.Add(instrumentSelector);
+            instrumentColumn.Children.Add(instrumentSelector);
+            Grid.SetColumn(instrumentColumn, 2);
+            selectorGrid.Children.Add(instrumentColumn);
+
+            root.Children.Add(selectorGrid);
             linkedInstrument = instrumentSelector.Instrument;
 
             root.Children.Add(MakeLabel("Initial risk settings (instrument currency; MNQ/NQ usually USD)"));
@@ -1111,8 +1160,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
 
             monitorStatusText.Text = snapshot.MonitorStatus;
-            positionText.Text = snapshot.PositionText;
-            bracketText.Text = snapshot.BracketText;
+            RenderPositionText(snapshot);
+            RenderBracketText(snapshot);
             flatAllText.Text = snapshot.FlatAllText;
             flatAllButton.IsEnabled = !snapshot.FlatAllBusy;
             flatAllButton.Content = snapshot.FlatAllBusy ? "Flattening..." : "Flat All";
@@ -1128,6 +1177,64 @@ namespace NinjaTrader.NinjaScript.AddOns
                 targetRiskInput.Text = snapshot.TakeProfitTargetAmount.ToString("0.##", CultureInfo.InvariantCulture);
                 beOffsetInput.Text = snapshot.BreakevenOffsetTicks.ToString(CultureInfo.InvariantCulture);
                 initialSnapshotApplied = true;
+            }
+        }
+
+        // v13.9：仓位行 = "方向 手数  |  PnL: 金额"。金额按符号上色（亏损红 / 盈利绿 / 中性默认色）。
+        private void RenderPositionText(PositionManagerSnapshot snapshot)
+        {
+            positionText.Inlines.Clear();
+
+            string head = !string.IsNullOrEmpty(snapshot.PositionHeadText)
+                ? snapshot.PositionHeadText
+                : snapshot.PositionText;
+            if (string.IsNullOrEmpty(head))
+                return;
+
+            positionText.Inlines.Add(new System.Windows.Documents.Run(head));
+
+            if (string.IsNullOrEmpty(snapshot.PositionPnlText))
+                return;
+
+            positionText.Inlines.Add(new System.Windows.Documents.Run("  |  PnL: "));
+            System.Windows.Documents.Run pnlRun = new System.Windows.Documents.Run(snapshot.PositionPnlText);
+            Brush brush = PnlToneBrush(snapshot.PositionPnlTone);
+            if (brush != null)
+                pnlRun.Foreground = brush;
+            positionText.Inlines.Add(pnlRun);
+        }
+
+        // v13.9：订单信息每行 = "SL/TP/TP1 状态 | Qty | 价格 | 预计盈亏"，预计盈亏单独上色。
+        private void RenderBracketText(PositionManagerSnapshot snapshot)
+        {
+            bracketText.Inlines.Clear();
+
+            if (snapshot.BracketLegs == null || snapshot.BracketLegs.Count == 0)
+            {
+                bracketText.Text = snapshot.BracketText ?? string.Empty;
+                return;
+            }
+
+            for (int i = 0; i < snapshot.BracketLegs.Count; i++)
+            {
+                BracketLegSnapshot leg = snapshot.BracketLegs[i];
+                if (leg == null)
+                    continue;
+
+                if (i > 0)
+                    bracketText.Inlines.Add(new System.Windows.Documents.LineBreak());
+
+                bracketText.Inlines.Add(new System.Windows.Documents.Run(leg.Text ?? string.Empty));
+
+                if (string.IsNullOrEmpty(leg.PnlText))
+                    continue;
+
+                bracketText.Inlines.Add(new System.Windows.Documents.Run(" | "));
+                System.Windows.Documents.Run pnlRun = new System.Windows.Documents.Run(leg.PnlText);
+                Brush brush = PnlToneBrush(leg.PnlTone);
+                if (brush != null)
+                    pnlRun.Foreground = brush;
+                bracketText.Inlines.Add(pnlRun);
             }
         }
 
@@ -1532,6 +1639,14 @@ namespace NinjaTrader.NinjaScript.AddOns
         }
     }
 
+    // 面板单条保护腿的展示信息（v13.9）：文本 + 预计盈亏 + 颜色倾向（-1 亏损红 / +1 盈利绿 / 0 默认色）。
+    public class BracketLegSnapshot
+    {
+        public string Text { get; set; }
+        public string PnlText { get; set; }
+        public int PnlTone { get; set; }
+    }
+
     public class PositionManagerSnapshot
     {
         public bool IsConfigured { get; set; }
@@ -1540,6 +1655,11 @@ namespace NinjaTrader.NinjaScript.AddOns
         public string MonitorStatus { get; set; }
         public string PositionText { get; set; }
         public string BracketText { get; set; }
+        // v13.9：结构化展示字段（UI 用 Inlines 给盈亏上色）；PositionText/BracketText 保留为纯文本版本。
+        public string PositionHeadText { get; set; }   // "Long  2 contracts" / "No account / instrument selected"
+        public string PositionPnlText { get; set; }    // "-$100" / "$100" / "$0" / "--"；未配置时为空
+        public int PositionPnlTone { get; set; }       // -1 红 / +1 绿 / 0 默认色
+        public List<BracketLegSnapshot> BracketLegs { get; set; }
         public string FlatAllText { get; set; }
         public double StopLossRiskAmount { get; set; }
         public double TakeProfitTargetAmount { get; set; }
@@ -1577,6 +1697,10 @@ namespace NinjaTrader.NinjaScript.AddOns
         private const bool AutoRepairMissingLegsEnabled = false;
         // 退出腿刚成交后的静默窗口：期间不把"腿已进入终态"误报成"腿缺失"。
         private const int ExitFillQuietMs = 2000;
+
+        // v13.9：行情驱动的 PnL 刷新节流（≤ 5 次/秒，仅当有持仓且面板已订阅时才刷新）。
+        private const int PnlRefreshIntervalMs = 200;
+        private DateTime lastPnlRefreshUtc = DateTime.MinValue;
 
         private readonly Dispatcher dispatcher;
         private readonly DispatcherTimer watchdog;
@@ -2166,10 +2290,48 @@ namespace NinjaTrader.NinjaScript.AddOns
             snapshot.FlatAllBusy = flatAllBusy;
             snapshot.CanChangeSelection = !configured || (!flatAllBusy && latestQuantity <= 0 && !HasActiveOurExitLegs());
             snapshot.MonitorStatus = monitorStatus;
-            snapshot.PositionText = !configured
-                ? "No account / instrument selected"
-                : string.Format("{0}  {1} contracts  |  Avg {2}", latestSide, latestQuantity,
-                    latestQuantity > 0 ? latestAveragePrice.ToString("0.########") : "--");
+
+            // v13.9：去掉 Avg 显示，改为 "方向 手数 | PnL: 金额"（PnL 用立刻平仓价）。
+            if (!configured)
+            {
+                snapshot.PositionHeadText = "No account / instrument selected";
+                snapshot.PositionPnlText = string.Empty;
+                snapshot.PositionPnlTone = 0;
+                snapshot.PositionText = snapshot.PositionHeadText;
+            }
+            else
+            {
+                string head = string.Format("{0}  {1} contracts", latestSide, latestQuantity);
+                snapshot.PositionHeadText = head;
+
+                if (latestQuantity <= 0 || latestSide == MarketPosition.Flat)
+                {
+                    // 空仓：显示 $0，中性色（用户确认口径）。
+                    snapshot.PositionPnlText = "$0";
+                    snapshot.PositionPnlTone = 0;
+                }
+                else
+                {
+                    double markPrice;
+                    double floatingPnl;
+                    if (TryGetMarkPrice(latestSide, out markPrice) &&
+                        TryComputeExitPnl(latestSide, latestQuantity, latestAveragePrice, markPrice, out floatingPnl))
+                    {
+                        int pnlTone;
+                        snapshot.PositionPnlText = FormatPnlMoney(floatingPnl, out pnlTone);
+                        snapshot.PositionPnlTone = pnlTone;
+                    }
+                    else
+                    {
+                        snapshot.PositionPnlText = "--";
+                        snapshot.PositionPnlTone = 0;
+                    }
+                }
+
+                snapshot.PositionText = snapshot.PositionHeadText + "  |  PnL: " + snapshot.PositionPnlText;
+            }
+
+            snapshot.BracketLegs = GetBracketLegs();
             snapshot.BracketText = GetBracketSummary();
             snapshot.FlatAllText = flatAllStatus + (string.IsNullOrEmpty(lastStatusMessage) ? string.Empty : "\n" + lastStatusMessage);
             snapshot.StopLossRiskAmount = stopLossRiskAmount;
@@ -2325,10 +2487,35 @@ namespace NinjaTrader.NinjaScript.AddOns
                 if (e == null || instrument == null || e.Instrument == null || e.Instrument.FullName != instrument.FullName)
                     return;
 
+                bool quoteChanged = false;
                 if (e.MarketDataType == MarketDataType.Bid)
-                    lastBid = e.Price;
+                {
+                    if (lastBid != e.Price)
+                    {
+                        lastBid = e.Price;
+                        quoteChanged = true;
+                    }
+                }
                 else if (e.MarketDataType == MarketDataType.Ask)
-                    lastAsk = e.Price;
+                {
+                    if (lastAsk != e.Price)
+                    {
+                        lastAsk = e.Price;
+                        quoteChanged = true;
+                    }
+                }
+
+                // v13.9：持仓时让面板的 PnL 随 Bid/Ask 变化刷新（节流 ≤ 5 次/秒；
+                // 仅当面板已订阅且确实有持仓时才做，空仓 / 面板关闭时不产生任何额外开销）。
+                if (!quoteChanged || !configured || latestQuantity <= 0 || SnapshotUpdated == null)
+                    return;
+
+                DateTime now = DateTime.UtcNow;
+                if ((now - lastPnlRefreshUtc).TotalMilliseconds < PnlRefreshIntervalMs)
+                    return;
+
+                lastPnlRefreshUtc = now;
+                PostToDispatcher(PublishSnapshot);
             }
             catch (Exception ex)
             {
@@ -3491,36 +3678,126 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (!isManagingPosition)
                 return latestQuantity > 0 ? "Position is not managed (existing position at monitor start or not owned by this AddOn)." : "No managed bracket";
 
-            // 只显示"当前仍然有效"的 SL/TP（Working / Accepted / PartFilled / 过渡中）。
-            // 已 Cancelled / Filled / Rejected 的历史订单不再显示，避免把多轮持仓的旧单混在一起。
-            string stopText = null;
-            string targetText = null;
-            string tp1Text = null;
+            List<BracketLegSnapshot> legs = GetBracketLegs();
+            if (legs.Count == 0)
+                return "No active SL/TP right now. Check the Orders tab.";
 
+            List<string> parts = new List<string>();
+            foreach (BracketLegSnapshot leg in legs)
+                parts.Add(string.IsNullOrEmpty(leg.PnlText) ? leg.Text : leg.Text + " | " + leg.PnlText);
+            return string.Join("\n", parts.ToArray());
+        }
+
+        // 当前仍然有效（Active/Pending）的 SL / TP / TP1 腿；固定按 SL、TP、TP1 顺序。
+        // 已 Cancelled / Filled / Rejected 的历史订单不再显示，避免把多轮持仓的旧单混在一起。
+        private List<BracketLegSnapshot> GetBracketLegs()
+        {
+            List<BracketLegSnapshot> legs = new List<BracketLegSnapshot>();
+            if (!configured || !isManagingPosition)
+                return legs;
+
+            Order stop = null;
+            Order target = null;
+            Order tp1 = null;
             foreach (Order order in GetAccountOrdersSnapshot())
             {
                 if (!IsOurOrder(order) || !IsActiveOrPendingState(order.OrderState))
                     continue;
 
-                if (order.Name == stopOrderName && stopText == null)
-                    stopText = string.Format("SL {0} | Qty {1} | {2}", order.OrderState, order.Quantity, order.StopPrice);
-                else if (order.Name == targetOrderName && targetText == null)
-                    targetText = string.Format("TP {0} | Qty {1} | {2}", order.OrderState, order.Quantity, order.LimitPrice);
-                else if (order.Name == tp1OrderName && tp1Text == null)
-                    tp1Text = string.Format("TP1 {0} | Qty {1} | {2}", order.OrderState, order.Quantity, order.LimitPrice);
+                if (order.Name == stopOrderName && stop == null)
+                    stop = order;
+                else if (order.Name == targetOrderName && target == null)
+                    target = order;
+                else if (order.Name == tp1OrderName && tp1 == null)
+                    tp1 = order;
             }
 
-            if (stopText == null && targetText == null && tp1Text == null)
-                return "No active SL/TP right now. Check the Orders tab.";
+            if (stop != null)
+                legs.Add(BuildBracketLeg("SL", stop.OrderState, stop.Quantity, stop.Filled, stop.StopPrice));
+            if (target != null)
+                legs.Add(BuildBracketLeg("TP", target.OrderState, target.Quantity, target.Filled, target.LimitPrice));
+            if (tp1 != null)
+                legs.Add(BuildBracketLeg("TP1", tp1.OrderState, tp1.Quantity, tp1.Filled, tp1.LimitPrice));
+            return legs;
+        }
 
-            List<string> parts = new List<string>();
-            if (stopText != null)
-                parts.Add(stopText);
-            if (targetText != null)
-                parts.Add(targetText);
-            if (tp1Text != null)
-                parts.Add(tp1Text);
-            return string.Join("\n", parts.ToArray());
+        // 单条腿的展示：价格 + 按当前持仓均价算出的"该腿全部成交时的预计盈亏"。
+        // 亏损/盈利的颜色由 PnlTone 决定（-1 红 / +1 绿 / 0 默认色）；无有效价或持仓为空时 "--"。
+        private BracketLegSnapshot BuildBracketLeg(string label, OrderState state, int quantity, int filled, double exitPrice)
+        {
+            BracketLegSnapshot leg = new BracketLegSnapshot();
+            leg.Text = string.Format("{0} {1} | Qty {2} | {3}", label, state, quantity, exitPrice);
+            leg.PnlText = "--";
+            leg.PnlTone = 0;
+
+            int remaining = quantity - filled;
+            if (remaining <= 0)
+                remaining = quantity;
+
+            double pnl;
+            if (IsValidPrice(exitPrice) &&
+                TryComputeExitPnl(latestSide, remaining, latestAveragePrice, exitPrice, out pnl))
+            {
+                int tone;
+                leg.PnlText = FormatPnlMoney(pnl, out tone);
+                leg.PnlTone = tone;
+            }
+            return leg;
+        }
+
+        // 每手每 tick 的货币价值（MNQ/NQ：PointValue × TickSize）。
+        private double GetTickValue()
+        {
+            if (instrument == null || instrument.MasterInstrument == null)
+                return 0;
+            double tickSize = instrument.MasterInstrument.TickSize;
+            double tickValue = instrument.MasterInstrument.PointValue * tickSize;
+            if (double.IsNaN(tickValue) || double.IsInfinity(tickValue) || tickValue <= 0)
+                return 0;
+            return tickValue;
+        }
+
+        // 以当前持仓方向/均价估算"指定数量在 exitPrice 成交"的盈亏（货币；Long: 价高为盈，Short 反之）。
+        private bool TryComputeExitPnl(MarketPosition side, int quantity, double averagePrice, double exitPrice, out double pnl)
+        {
+            pnl = 0;
+            if (side == MarketPosition.Flat || quantity <= 0)
+                return false;
+            if (!IsValidPrice(averagePrice) || !IsValidPrice(exitPrice))
+                return false;
+            if (instrument == null || instrument.MasterInstrument == null)
+                return false;
+
+            double tickSize = instrument.MasterInstrument.TickSize;
+            double tickValue = GetTickValue();
+            if (tickSize <= 0 || tickValue <= 0)
+                return false;
+
+            double ticks = (exitPrice - averagePrice) / tickSize;
+            if (side == MarketPosition.Short)
+                ticks = -ticks;
+            pnl = ticks * tickValue * quantity;
+            return true;
+        }
+
+        // 立刻平仓价：多头按 Bid（卖出）、空头按 Ask（买入）；行情未就绪返回 false。
+        private bool TryGetMarkPrice(MarketPosition side, out double price)
+        {
+            price = side == MarketPosition.Short ? lastAsk : lastBid;
+            return IsValidPrice(price);
+        }
+
+        // 金额格式：$100 / -$37.5 / $0；正数不加 + 号，最多两位小数并去尾零。
+        // tone：-1 亏损（红）/ +1 盈利（绿）/ 0 中性。
+        private static string FormatPnlMoney(double value, out int tone)
+        {
+            double rounded = Math.Round(value, 2, MidpointRounding.AwayFromZero);
+            tone = rounded > 0.004 ? 1 : (rounded < -0.004 ? -1 : 0);
+            if (tone == 0)
+                return "$0";
+
+            string abs = Math.Abs(rounded).ToString("0.##", CultureInfo.InvariantCulture);
+            return tone < 0 ? "-$" + abs : "$" + abs;
         }
 
         private void ReadPosition(Account sourceAccount, Instrument sourceInstrument,
