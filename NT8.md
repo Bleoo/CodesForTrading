@@ -4,7 +4,7 @@
 
 所有结论均以本仓库 `NinjaScript.cs` 的实际运行日志为依据，日志片段来自真实成交（MNQ，PAAPEX / Rithmic 通道）。
 
-> **版本对应**：本文对应代码基线 `14dcdde` + `v13.9`（TP1 第一止盈、TP1 成交后自动保本、Move to BE 按字面执行、按下单数量建仓、入场单可观测、面板窗口位置持久化与启动恢复、自动补腿全局关闭、Move to BE 刷新止盈期望价、**面板预计盈亏/PnL/选择器并排**）。行号为当前版本的近似值，改动后请用方法名检索。
+> **版本对应**：本文对应代码基线 `14dcdde` + `v13.10`（TP1 第一止盈、TP1 成交后自动保本、Move to BE 按字面执行、按下单数量建仓、入场单可观测、面板窗口位置持久化与启动恢复、自动补腿全局关闭、Move to BE 刷新止盈期望价、面板预计盈亏/PnL/选择器并排、**订单信息四列对齐**）。行号为当前版本的近似值，改动后请用方法名检索。
 > 文中凡标注「已回退」的设计，指 2026-12-10 曾被实现、随后按用户要求整体回退的方案，仅作知识保留，**不在当前代码中**。
 
 ---
@@ -27,6 +27,7 @@
 | 已实现 | **自动补腿全局关闭**：保护腿只在建仓时创建；缺失只提示不重建 | v13.7 变更 |
 | 已实现 | Move to BE 时刷新止盈期望价（不再把手动改过的止盈价改回开仓价） | v13.8 修复 |
 | 已实现 | 面板显示：仓位行 PnL（浮盈）、各腿预计盈亏、Account/Instrument 并排 | v13.9 新增 |
+| 已实现 | 订单信息四列对齐（SL/TP/TP1 名称、数量、价格、预计盈亏按列对齐） | v13.10 新增 |
 | 已回退 | 成交封闸 `RegisterExitLegFill` / `exitInProgress` | 不在代码中 |
 | 已回退 | 价格护栏 `IsExitPriceSafe`（拒发"提交即成交"的腿） | 不在代码中 |
 | 已回退 | `CreateFreshOcoId()`（补腿强制新建 OCO ID） | 不在代码中 |
@@ -182,56 +183,56 @@ private string QuantitySyncKey(Order order)
 
 ---
 
-## 6. 代码位置速查（对应 v13.9）
+## 6. 代码位置速查（对应 v13.10）
 
 | 方法 | 近似行号 | 职责 |
 |---|---|---|
-| `Log` | 2352 | 面板日志 + Output 输出 |
-| `AllowOrderOperation` | 2393 | 全局限流（60 秒 20 次） |
-| `ProcessPositionSnapshot` | 2624 | 持仓快照总入口；周期切换、数量同步、补腿调度 |
-| `ProcessOrderUpdate` | 2764 | 订单事件入口；OCO 自愈登记、价格守护、价格捕获、TP1 自动保本排队、成交即撤 TP1、退出腿成交时间戳 |
-| `HandleEntryOrderUpdate` | 2856 | 入场单终态可见性（Filled/Rejected/Cancelled） |
-| `ClearPendingEntry` | 2875 | 建仓失败时清 pendingEntryQuantity / pendingEntryOrder |
-| `CaptureConfirmedManagedPrice` | 2921 | 记录经纪商确认后的工作价（记忆价） |
-| `RunPriceGuard` | 2964 | 价格守护：改单后工作价偏离已确认价则纠正一次 |
-| `SynchronizeOwnedBracketQuantity` | 3029 | 只改数量，显式携带当前确认价；建仓成交中暂停 |
-| `SynchronizeTp1Quantity` | 3105 | TP1 数量只向下收敛（不得超过持仓） |
-| `ArmAutoBreakevenAfterTp1` | 3158 | TP1 成交后排 600 ms 自动保本 |
-| `ExecuteAutoBreakevenAfterTp1` | 3169 | 调用 `MoveStopToBreakeven(false, …)` 并记录结果 |
-| `CancelTp1AfterPositionClosed` | 3189 | SL/TP 吃干净仓位时立即撤 TP1 |
-| `MoveStopToBreakeven` | 2134 / 2140 | 面板入口 / 带 `allowLoosen` 的实现 |
-| `QuantitySyncKey` | 3265 | 尝试计数键（`OrderId`） |
-| `EnsureManagedBracketCoverage` | 3313 | 保护腿覆盖检查；**v13.7 起补腿分支被常量关闭**，只做价格登记与缺失提示 |
-| `CancelAllOwnedBracketOrders` | 3536 | 只撤本实例订单（含 TP1） |
-| `HasActiveOurExitLegs` | 3565 | 是否仍有本实例活动订单 |
-| `IsOurOrder` | 3595 | 归属判定（订单名主键） |
-| `ResetManagedCycleState` | 4103 | 周期重置 |
-| `FinalizeManagedPositionFlat` | 4139 | 空仓确认后的收尾 |
-| `TryCreatePendingBracket` | 4151 | 待建 bracket 调度 |
-| `CreateInitialBracketOrders` | 4204 | 新持仓周期建立初始 SL/TP（+ TP1）—— 现在**唯一**的创建腿的地方 |
-| `HandleFlatAllFilled` | 4396 | Flat All 成交后的全撤流程 |
+| `Log` | 2413 | 面板日志 + Output 输出 |
+| `AllowOrderOperation` | 2454 | 全局限流（60 秒 20 次） |
+| `ProcessPositionSnapshot` | 2685 | 持仓快照总入口；周期切换、数量同步、补腿调度 |
+| `ProcessOrderUpdate` | 2825 | 订单事件入口；OCO 自愈登记、价格守护、价格捕获、TP1 自动保本排队、成交即撤 TP1、退出腿成交时间戳 |
+| `HandleEntryOrderUpdate` | 2917 | 入场单终态可见性（Filled/Rejected/Cancelled） |
+| `ClearPendingEntry` | 2936 | 建仓失败时清 pendingEntryQuantity / pendingEntryOrder |
+| `CaptureConfirmedManagedPrice` | 2982 | 记录经纪商确认后的工作价（记忆价） |
+| `RunPriceGuard` | 3025 | 价格守护：改单后工作价偏离已确认价则纠正一次 |
+| `SynchronizeOwnedBracketQuantity` | 3090 | 只改数量，显式携带当前确认价；建仓成交中暂停 |
+| `SynchronizeTp1Quantity` | 3166 | TP1 数量只向下收敛（不得超过持仓） |
+| `ArmAutoBreakevenAfterTp1` | 3219 | TP1 成交后排 600 ms 自动保本 |
+| `ExecuteAutoBreakevenAfterTp1` | 3230 | 调用 `MoveStopToBreakeven(false, …)` 并记录结果 |
+| `CancelTp1AfterPositionClosed` | 3250 | SL/TP 吃干净仓位时立即撤 TP1 |
+| `MoveStopToBreakeven` | 2195 / 2201 | 面板入口 / 带 `allowLoosen` 的实现 |
+| `QuantitySyncKey` | 3326 | 尝试计数键（`OrderId`） |
+| `EnsureManagedBracketCoverage` | 3374 | 保护腿覆盖检查；**v13.7 起补腿分支被常量关闭**，只做价格登记与缺失提示 |
+| `CancelAllOwnedBracketOrders` | 3597 | 只撤本实例订单（含 TP1） |
+| `HasActiveOurExitLegs` | 3626 | 是否仍有本实例活动订单 |
+| `IsOurOrder` | 3656 | 归属判定（订单名主键） |
+| `ResetManagedCycleState` | 4167 | 周期重置 |
+| `FinalizeManagedPositionFlat` | 4203 | 空仓确认后的收尾 |
+| `TryCreatePendingBracket` | 4215 | 待建 bracket 调度 |
+| `CreateInitialBracketOrders` | 4268 | 新持仓周期建立初始 SL/TP（+ TP1）—— 现在**唯一**的创建腿的地方 |
+| `HandleFlatAllFilled` | 4460 | Flat All 成交后的全撤流程 |
 
 **自动补腿开关（v13.7）**
 
 | 项 | 值 / 位置 | 说明 |
 |---|---|---|
-| `AutoRepairMissingLegsEnabled` | `false`，1697 行 | 置 `true` 可恢复旧补腿行为（不推荐：见第 14 节） |
-| `ExitFillQuietMs` | 2000，1699 行 | 退出腿刚成交 / 刚提交建仓的两个 2 秒静默窗（避免误报「保护腿缺失」） |
-| `lastExitFillUtc` | 2821 赋值 | 任一退出腿 `Filled` 时记录 |
-| `lastBracketSubmitUtc` | 4336 赋值 | 建仓 bracket 提交时记录 |
+| `AutoRepairMissingLegsEnabled` | `false`，1758 行 | 置 `true` 可恢复旧补腿行为（不推荐：见第 14 节） |
+| `ExitFillQuietMs` | 2000，1760 行 | 退出腿刚成交 / 刚提交建仓的两个 2 秒静默窗（避免误报「保护腿缺失」） |
+| `lastExitFillUtc` | 2882 赋值 | 任一退出腿 `Filled` 时记录 |
+| `lastBracketSubmitUtc` | 4400 赋值 | 建仓 bracket 提交时记录 |
 
 **面板窗口位置（v13.6）**
 
 | 方法 | 近似行号 | 职责 |
 |---|---|---|
-| `TryAutoOpenPanel` | 198 | 启动后按「上次开着」恢复窗口（Manager 未就绪最多重试 20 次） |
-| `OpenWindow` | 259 | 建窗并立即记录一次位置；取消待提交的「已关闭」 |
-| `ShouldReopen` | 277 | 读取 `WindowWasOpen` |
-| `ApplyPersistedPlacement` | 352 | 恢复位置/尺寸/最大化，并把标题栏夹回虚拟桌面 |
-| `PersistPlacement` | 391 | 用 `RestoreBounds` 落盘（500 ms 去抖，值未变不写） |
-| `CommitClosedState` | 477 | 延迟 1.5 秒写 `WindowWasOpen=false`；退出流程中跳过 |
-| `GetWindowPlacement` / `SaveWindowPlacement` | 3874 / 3887 | 服务层读写（与风险参数同文件、单一写入点） |
-| `LoadSettings` / `SaveSettings` | 3929 / 4018 | 解析与写入 `WindowLeft/Top/Width/Height/Maximized/WasOpen` |
+| `TryAutoOpenPanel` | 207 | 启动后按「上次开着」恢复窗口（Manager 未就绪最多重试 20 次） |
+| `OpenWindow` | 268 | 建窗并立即记录一次位置；取消待提交的「已关闭」 |
+| `ShouldReopen` | 286 | 读取 `WindowWasOpen` |
+| `ApplyPersistedPlacement` | 361 | 恢复位置/尺寸/最大化，并把标题栏夹回虚拟桌面 |
+| `PersistPlacement` | 400 | 用 `RestoreBounds` 落盘（500 ms 去抖，值未变不写） |
+| `CommitClosedState` | 486 | 延迟 1.5 秒写 `WindowWasOpen=false`；退出流程中跳过 |
+| `GetWindowPlacement` / `SaveWindowPlacement` | 3938 / 3951 | 服务层读写（与风险参数同文件、单一写入点） |
+| `LoadSettings` / `SaveSettings` | 3993 / 4082 | 解析与写入 `WindowLeft/Top/Width/Height/Maximized/WasOpen` |
 
 ---
 
@@ -537,7 +538,7 @@ ArmPriceGuard();     // 开启 4 秒价格守护窗口
 
 ---
 
-## 16. v13.9：面板显示增强（预计盈亏 / PnL / 选择器并排）
+## 16. v13.9 / v13.10：面板显示增强（预计盈亏 / PnL / 选择器并排 / 订单信息对齐）
 
 ### 1. 仓位行（原 "Long  2 contracts | Avg 27564.5"）
 
@@ -550,7 +551,19 @@ ArmPriceGuard();     // 开启 4 秒价格守护窗口
 
 ### 2. 订单信息每行（SL / TP / TP1）
 
-- 格式：`SL Working | Qty 2 | 27552 | -$100`，即原文本后追加 ` | 预计盈亏`。
+- **v13.10 起为四列对齐表格**（原为 `SL Working | Qty 2 | 27552 | -$100` 纯文本拼接，
+  `SL`/`TP`/`TP1` 长度不同导致列错位）：
+
+  ```
+  SL Working      Qty 2     27552      -$100
+  TP Working      Qty 2   27589.5       $200
+  TP1 Working     Qty 1     27576       $100
+  ```
+
+  实现：固定 4 列 `Grid`（名称+状态 | `Qty n` | 价格 | 预计盈亏），列宽 `GridLength.Auto` 按最宽内容自动确定，
+  价格列与盈亏列右对齐；表格在 `BuildUi` 时一次性创建（最多 3 行 × 4 列），每次快照只更新
+  各 `TextBlock` 的 `Text / Foreground / Visibility`；无活动腿时仍显示原单行提示文本。
+  快照侧 `BracketLegSnapshot` 额外提供 `Name` / `QtyText` / `PriceText` 三个分列字段（`Text` 保留纯文本）。
 - **预计盈亏定义**：该腿**剩余手数**（`Qty − Filled`）全部在该腿价格成交时的盈亏：
   `(exitPrice − avg) / TickSize × 易手Tick价值 × remainingQty`（Short 取反）。
   SL 在亏损侧为负（红），TP / TP1 在盈利侧为正（绿）；若 SL 已被移到均价盈利侧则按实际符号显示绿色。
@@ -573,16 +586,16 @@ ArmPriceGuard();     // 开启 4 秒价格守护窗口
 
 | 方法 | 近似行号 | 职责 |
 |---|---|---|
-| `RenderPositionText` | 1184 | 仓位行 Inlines：head + 彩色 PnL |
-| `RenderBracketText` | 1208 | 订单信息 Inlines：每腿文本 + 彩色预计盈亏 |
-| `GetSnapshot` | 2286 | 组装 `PositionHeadText/PositionPnlText/PositionPnlTone/BracketLegs` |
-| `OnMarketDataUpdate` | 2483 | Bid/Ask 变化时节流刷新 PnL |
-| `GetBracketSummary` / `GetBracketLegs` / `BuildBracketLeg` | 3674 / 3693 / 3726 | 腿列表与预计盈亏 |
-| `GetTickValue` / `TryComputeExitPnl` / `TryGetMarkPrice` / `FormatPnlMoney` | 3749 / 3761 / 3784 / 3792 | 每 tick 价值、盈亏计算、锚定价、金额格式化 |
-| `PnlLossBrush` / `PnlProfitBrush` | 528 行附近 | 亏损红 `#F25C5C` / 盈利绿 `#35C759` |
+| `RenderPositionText` | 1229 | 仓位行 Inlines：head + 彩色 PnL |
+| `RenderBracketText` | 1254 | 订单信息 Inlines：每腿文本 + 彩色预计盈亏 |
+| `GetSnapshot` | 2347 | 组装 `PositionHeadText/PositionPnlText/PositionPnlTone/BracketLegs` |
+| `OnMarketDataUpdate` | 2544 | Bid/Ask 变化时节流刷新 PnL |
+| `GetBracketSummary` / `GetBracketLegs` / `BuildBracketLeg` | 3735 / 3754 / 3787 | 腿列表与预计盈亏 |
+| `GetTickValue` / `TryComputeExitPnl` / `TryGetMarkPrice` / `FormatPnlMoney` | 3813 / 3825 / 3848 / 3856 | 每 tick 价值、盈亏计算、锚定价、金额格式化 |
+| `PnlLossBrush` / `PnlProfitBrush` | 541 行附近 | 亏损红 `#F25C5C` / 盈利绿 `#35C759` |
 
 未触碰任何订单逻辑：`CreateOrder/Submit/Cancel/Change` 调用点仍为 7/4/3/4。
 
 ---
 
-_最后更新：2026-12-18，对应 v13.9（面板预计盈亏/PnL/选择器并排）；新增第 16 节记录计算口径、刷新节流与布局改动，第 6 节行号同步刷新。_
+_最后更新：2026-12-18，对应 v13.10（订单信息四列对齐）；第 16 节补充对齐实现说明，第 6 节行号同步刷新。_

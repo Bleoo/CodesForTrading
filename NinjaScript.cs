@@ -17,7 +17,7 @@ using NinjaTrader.Gui.Tools;
 using NinjaTrader.NinjaScript;
 #endregion
 
-// Position Manager AddOn  ---  v13.9
+// Position Manager AddOn  ---  v13.10
 //
 // 设计原则（与 PositionSyncAndBE 一致，并把"保护"做到底）：
 //   A. 只有"从确认空仓 -> 新开仓"才计算一次初始 SL/TP。同一个持仓周期内，
@@ -122,6 +122,15 @@ using NinjaTrader.NinjaScript;
 //   6. Account 与 Instrument 选择器改为同一排两列（长说明移入 ToolTip），节省一行高度。
 //   7. 不触碰任何订单逻辑：不新增 CreateOrder/Submit/Cancel/Change。
 //
+// v13.10 相对 v13.9 的改动（订单信息四列对齐）：
+//   1. SL / TP / TP1 不再用 "A | B | C | D" 纯文本拼接（"SL"/"TP"/"TP1" 长度不同导致列错位），
+//      改为固定 4 列 Grid：名称(状态) | Qty | 价格 | 预计盈亏。
+//   2. 列宽 GridLength.Auto 按各行最宽内容自动确定：价格列与预计盈亏列右对齐，三行对齐成表。
+//   3. 预计盈亏仍在第 4 列单独上色（亏损红 / 盈利绿 / 中性默认色）；无活动腿时仍回退到原单行提示文本。
+//   4. 行/列控件在 BuildUi 时一次性创建（最多 3 行），每次快照只改 Text/Foreground/Visibility，
+//      不重复创建控件；BracketLegSnapshot 新增 Name / QtyText / PriceText 三个分列字段。
+//   5. 不触碰订单逻辑与快照数值口径。
+//
 // v13 相对上一版的改动：
 //   1. 删除面板上的 AUTO ORDER SAFETY（开关 + Resume 按钮）。手数同步恒定开启。
 //   2. 新增 bracketIssuedForCurrentPosition 闸门：一个持仓周期只允许创建一次初始
@@ -133,7 +142,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 {
     public class PositionManagerAddOn : AddOnBase
     {
-        public const string BuildTag = "v13.9";
+        public const string BuildTag = "v13.10";
 
         public static PositionManagerService Manager { get; private set; }
 
@@ -509,6 +518,10 @@ namespace NinjaTrader.NinjaScript.AddOns
         private TextBlock monitorStatusText;
         private TextBlock positionText;
         private TextBlock bracketText;
+        // v13.10：SL/TP/TP1 用 4 列表格逐格渲染，保证名称 / 数量 / 价格 / 预计盈亏各列对齐。
+        private const int MaxBracketLegRows = 3;
+        private Grid bracketGrid;
+        private TextBlock[,] bracketLegTexts;
         private TextBlock flatAllText;
         private TextBox logBox;
         private Button buyButton;
@@ -668,9 +681,41 @@ namespace NinjaTrader.NinjaScript.AddOns
             positionText.Margin = new Thickness(0, 2, 0, 4);
             root.Children.Add(positionText);
 
+            // v13.10：订单信息区 = 提示文本（无活动腿时显示） + 4 列对齐表格（SL / TP / TP1）。
+            StackPanel bracketHost = new StackPanel { Orientation = Orientation.Vertical, Margin = new Thickness(0, 0, 0, 12) };
+
             bracketText = MakeValueText("No managed bracket", 12, FontWeights.Normal);
-            bracketText.Margin = new Thickness(0, 0, 0, 12);
-            root.Children.Add(bracketText);
+            bracketHost.Children.Add(bracketText);
+
+            bracketGrid = new Grid { Visibility = Visibility.Collapsed };
+            for (int col = 0; col < 4; col++)
+                bracketGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            bracketLegTexts = new TextBlock[MaxBracketLegRows, 4];
+            for (int row = 0; row < MaxBracketLegRows; row++)
+            {
+                bracketGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                for (int col = 0; col < 4; col++)
+                {
+                    TextBlock cell = new TextBlock
+                    {
+                        Text = string.Empty,
+                        FontSize = 12,
+                        FontWeight = FontWeights.Normal,
+                        Visibility = Visibility.Collapsed,
+                        Margin = new Thickness(col == 0 ? 0 : 12, 0, 0, 0)
+                    };
+                    // 价格、预计盈亏两列右对齐，方便纵向比较位数。
+                    if (col >= 2)
+                        cell.TextAlignment = TextAlignment.Right;
+                    Grid.SetRow(cell, row);
+                    Grid.SetColumn(cell, col);
+                    bracketGrid.Children.Add(cell);
+                    bracketLegTexts[row, col] = cell;
+                }
+            }
+            bracketHost.Children.Add(bracketGrid);
+            root.Children.Add(bracketHost);
 
             root.Children.Add(MakeSectionHeader("ORDER TICKET"));
             Grid quantityGrid = new Grid { Margin = new Thickness(0, 4, 0, 8) };
@@ -1204,38 +1249,51 @@ namespace NinjaTrader.NinjaScript.AddOns
             positionText.Inlines.Add(pnlRun);
         }
 
-        // v13.9：订单信息每行 = "SL/TP/TP1 状态 | Qty | 价格 | 预计盈亏"，预计盈亏单独上色。
+        // v13.10：订单信息改为 4 列表格（名称 / 数量 / 价格 / 预计盈亏），各列按最宽内容自动对齐；
+        // 预计盈亏单独上色。没有活动腿时回退到单行提示文本。
         private void RenderBracketText(PositionManagerSnapshot snapshot)
         {
-            bracketText.Inlines.Clear();
+            List<BracketLegSnapshot> legs = snapshot.BracketLegs;
+            bool hasLegs = legs != null && legs.Count > 0;
 
-            if (snapshot.BracketLegs == null || snapshot.BracketLegs.Count == 0)
+            bracketText.Visibility = hasLegs ? Visibility.Collapsed : Visibility.Visible;
+            bracketGrid.Visibility = hasLegs ? Visibility.Visible : Visibility.Collapsed;
+
+            if (!hasLegs)
             {
                 bracketText.Text = snapshot.BracketText ?? string.Empty;
                 return;
             }
 
-            for (int i = 0; i < snapshot.BracketLegs.Count; i++)
+            for (int row = 0; row < MaxBracketLegRows; row++)
             {
-                BracketLegSnapshot leg = snapshot.BracketLegs[i];
+                BracketLegSnapshot leg = row < legs.Count ? legs[row] : null;
                 if (leg == null)
+                {
+                    for (int col = 0; col < 4; col++)
+                    {
+                        bracketLegTexts[row, col].Text = string.Empty;
+                        bracketLegTexts[row, col].Visibility = Visibility.Collapsed;
+                    }
                     continue;
+                }
 
-                if (i > 0)
-                    bracketText.Inlines.Add(new System.Windows.Documents.LineBreak());
-
-                bracketText.Inlines.Add(new System.Windows.Documents.Run(leg.Text ?? string.Empty));
-
-                if (string.IsNullOrEmpty(leg.PnlText))
-                    continue;
-
-                bracketText.Inlines.Add(new System.Windows.Documents.Run(" | "));
-                System.Windows.Documents.Run pnlRun = new System.Windows.Documents.Run(leg.PnlText);
-                Brush brush = PnlToneBrush(leg.PnlTone);
-                if (brush != null)
-                    pnlRun.Foreground = brush;
-                bracketText.Inlines.Add(pnlRun);
+                SetBracketCell(row, 0, leg.Name, null);
+                SetBracketCell(row, 1, leg.QtyText, null);
+                SetBracketCell(row, 2, leg.PriceText, null);
+                SetBracketCell(row, 3, leg.PnlText, PnlToneBrush(leg.PnlTone));
             }
+        }
+
+        private void SetBracketCell(int row, int col, string text, Brush foreground)
+        {
+            TextBlock cell = bracketLegTexts[row, col];
+            cell.Text = text ?? string.Empty;
+            if (foreground != null)
+                cell.Foreground = foreground;
+            else
+                cell.ClearValue(TextBlock.ForegroundProperty);
+            cell.Visibility = string.IsNullOrEmpty(cell.Text) ? Visibility.Collapsed : Visibility.Visible;
         }
 
         private void OnLogAdded(string line)
@@ -1639,10 +1697,13 @@ namespace NinjaTrader.NinjaScript.AddOns
         }
     }
 
-    // 面板单条保护腿的展示信息（v13.9）：文本 + 预计盈亏 + 颜色倾向（-1 亏损红 / +1 盈利绿 / 0 默认色）。
+    // 面板单条保护腿的展示信息（v13.9 / v13.10）：分列文本 + 预计盈亏 + 颜色倾向（-1 亏损红 / +1 盈利绿 / 0 默认色）。
     public class BracketLegSnapshot
     {
-        public string Text { get; set; }
+        public string Text { get; set; }       // 纯文本版："SL Working | Qty 2 | 27552"
+        public string Name { get; set; }       // v13.10 对齐用："SL Working"
+        public string QtyText { get; set; }    // "Qty 2"
+        public string PriceText { get; set; }  // "27552"
         public string PnlText { get; set; }
         public int PnlTone { get; set; }
     }
@@ -3726,7 +3787,10 @@ namespace NinjaTrader.NinjaScript.AddOns
         private BracketLegSnapshot BuildBracketLeg(string label, OrderState state, int quantity, int filled, double exitPrice)
         {
             BracketLegSnapshot leg = new BracketLegSnapshot();
-            leg.Text = string.Format("{0} {1} | Qty {2} | {3}", label, state, quantity, exitPrice);
+            leg.Name = string.Format("{0} {1}", label, state);
+            leg.QtyText = string.Format("Qty {0}", quantity);
+            leg.PriceText = exitPrice.ToString(CultureInfo.InvariantCulture);
+            leg.Text = string.Format("{0} | {1} | {2}", leg.Name, leg.QtyText, leg.PriceText);
             leg.PnlText = "--";
             leg.PnlTone = 0;
 
