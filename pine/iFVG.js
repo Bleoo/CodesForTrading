@@ -2,88 +2,89 @@
 indicator("iFVG 策略", shorttitle="iFVG 策略", format=format.price, precision=0, overlay=true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 500)
 // Define "fp" as the number of periods and keep a minimum value of 1 for error handling.
 fp = input.int(group = "Fractal", title="Fractal Periods", defval=1, minval=1)
-fp_keep_max = input.int(group = "Fractal", title="最多绘制分型线 N 条（自管上限，TradingView 硬限 500 条）", defval=320, minval=50, maxval=460)
-fp_sweep_show = input.int(group = "Fractal", title="已清扫分型最多显示 N 个（只留最近 N 个）", defval=10, minval=1, maxval=100)
+fp_sweep_show = input.int(group = "Fractal", title="已清扫分型最多显示 N 个（只留最近被清扫的 N 个）", defval=10, minval=1, maxval=100)
 fp_line_color = input.color(group = "Fractal", title="Fractal color", defval=color.black)
 risk = input.int(group = "计算", title="Risk", defval=400, minval=1)
 tick_price = input.float(group = "计算", title="tick_price", defval=0.5, minval=0.1, step=0.1)
 
 
-// ------------ 15m 3K 分形（当前 15 分钟级别，红色线向右延伸，并决定 15s 分形检测窗口的左边界）
-// 图表运行在 15s 级别，这里用 request.security 取 15m 已收盘 K 线做 3K 分形判定：
-//   上分型：中间 15m K 线高点同时高于左右相邻两根
-//   下分型：中间 15m K 线低点同时低于左右相邻两根
-// 只记住最近一个上分型点和一个下分型点：各画一条红色水平线向右延伸，并取两者中更靠左者作为 15s 分形显示的左边界 A。
-m15_tf = input.timeframe("15", "15m 分形周期", group = "15m 分形")
+// ------------ 大周期3K 分形（周期由输入「大分形周期」决定，须大于图表周期；红色水平线向右延伸，并决定小周期分形检测窗口的左边界）
+// 图表运行在更小周期（如 15s），这里用 request.security 取「大分形周期」已收盘 K 线做 3K 分形判定：
+//   上分型：中间那根大周期K 线高点同时高于左右相邻两根
+//   下分型：中间那根大周期K 线低点同时低于左右相邻两根
+// 只记住最近一个上分型点和一个下分型点：各画一条水平线向右延伸，并取两者中更靠左者作为小周期分形显示的左边界 A。
+htf_tf = input.timeframe("15", "大分形周期", group = "大分形周期")
+htf_line_color = input.color(color.red, "大周期上/下分型线颜色", group = "大分形周期")
+htf_line_width = input.int(2, "大周期上/下分型线粗细", minval=1, maxval=10, group = "大分形周期")
 
-// lookahead_on + 历史偏移 [1]/[2]/[3] 为非重绘写法：取到的始终是最近 3 根"已收盘"的 15m K 线
-//   m15_h1/m15_l1 = N-1（最近一根已收盘 15m）；m15_h2/m15_l2 = N-2（分形候选）；m15_h3/m15_l3 = N-3
-//   m15_t2 = 分形候选那根 15m K 线的开盘时间（用于去重与定位）
-[m15_h1, m15_h2, m15_h3, m15_l1, m15_l2, m15_l3, m15_t2] = request.security(
-  syminfo.tickerid, m15_tf,
+// lookahead_on + 历史偏移 [1]/[2]/[3] 为非重绘写法：取到的始终是最近 3 根"已收盘"的大周期K 线
+//   htf_h1/htf_l1 = N-1（最近一根已收盘 大周期）；htf_h2/htf_l2 = N-2（分形候选）；htf_h3/htf_l3 = N-3
+//   htf_t2 = 分形候选那根 大周期K 线的开盘时间（用于去重与定位）
+[htf_h1, htf_h2, htf_h3, htf_l1, htf_l2, htf_l3, htf_t2] = request.security(
+  syminfo.tickerid, htf_tf,
   [high[1], high[2], high[3], low[1], low[2], low[3], time[2]],
   lookahead = barmerge.lookahead_on)
 
-// 记录最近几个 15m 周期起点对应的图表 bar_index，把 15m 分形 K 线映射到 15s 图表横坐标
-var int[] m15_start_times = array.new_int()
-var int[] m15_start_bars = array.new_int()
-if timeframe.change(m15_tf)
-    array.push(m15_start_times, time(m15_tf))
-    array.push(m15_start_bars, bar_index)
-    if array.size(m15_start_times) > 5
-        array.shift(m15_start_times)
-        array.shift(m15_start_bars)
+// 记录最近几个 大周期周期起点对应的图表 bar_index，把 大周期分形 K 线映射到 15s 图表横坐标
+var int[] htf_start_times = array.new_int()
+var int[] htf_start_bars = array.new_int()
+if timeframe.change(htf_tf)
+    array.push(htf_start_times, time(htf_tf))
+    array.push(htf_start_bars, bar_index)
+    if array.size(htf_start_times) > 5
+        array.shift(htf_start_times)
+        array.shift(htf_start_bars)
 
-var line m15_up_line = na        // 最近一个 15m 上分型点：红线
-var line m15_dn_line = na        // 最近一个 15m 下分型点：红线
-var int m15_last_up_t = 0        // 上分型点所在 15m K 线时间（去重）
-var int m15_last_dn_t = 0        // 下分型点所在 15m K 线时间（去重）
-var int m15_up_bar = na          // 上分型点在图表上的 bar_index（分形所在 15m K 线的第一根 15s K）
-var int m15_dn_bar = na          // 下分型点在图表上的 bar_index
-var float m15_up_px = na         // 上分型点价格（该 15m K 的高点）
-var float m15_dn_px = na         // 下分型点价格（该 15m K 的低点）
+var line htf_up_line = na        // 最近一个 大周期上分型点：红线
+var line htf_dn_line = na        // 最近一个 大周期下分型点：红线
+var int htf_last_up_t = 0        // 上分型点所在 大周期K 线时间（去重）
+var int htf_last_dn_t = 0        // 下分型点所在 大周期K 线时间（去重）
+var int htf_up_bar = na          // 上分型点在图表上的 bar_index（分形所在 大周期K 线的第一根 15s K）
+var int htf_dn_bar = na          // 下分型点在图表上的 bar_index
+var float htf_up_px = na         // 上分型点价格（该 大周期K 的高点）
+var float htf_dn_px = na         // 下分型点价格（该 大周期K 的低点）
 var int fp_total = 0             // 全历史累计识别到的 15s 分型数（仅用于调试统计，不参与显示）
 
-m15_is_up_fp = not na(m15_h2) and m15_h2 > m15_h1 and m15_h2 > m15_h3
-m15_is_dn_fp = not na(m15_l2) and m15_l2 < m15_l1 and m15_l2 < m15_l3
+htf_is_up_fp = not na(htf_h2) and htf_h2 > htf_h1 and htf_h2 > htf_h3
+htf_is_dn_fp = not na(htf_l2) and htf_l2 < htf_l1 and htf_l2 < htf_l3
 
-m15_pos = array.indexof(m15_start_times, m15_t2)
-int m15_fp_bar = na
-if m15_pos >= 0
-    m15_fp_bar := array.get(m15_start_bars, m15_pos)
+htf_pos = array.indexof(htf_start_times, htf_t2)
+int htf_fp_bar = na
+if htf_pos >= 0
+    htf_fp_bar := array.get(htf_start_bars, htf_pos)
 
-if m15_is_up_fp and m15_t2 != m15_last_up_t and not na(m15_fp_bar)
-    m15_last_up_t := m15_t2
-    m15_up_bar := m15_fp_bar
-    m15_up_px := m15_h2
-    if not na(m15_up_line)
-        line.delete(m15_up_line)
-    m15_up_line := line.new(x1 = m15_fp_bar, y1 = m15_h2, x2 = bar_index, y2 = m15_h2, color = color.red, width = 2)
+if htf_is_up_fp and htf_t2 != htf_last_up_t and not na(htf_fp_bar)
+    htf_last_up_t := htf_t2
+    htf_up_bar := htf_fp_bar
+    htf_up_px := htf_h2
+    if not na(htf_up_line)
+        line.delete(htf_up_line)
+    htf_up_line := line.new(x1 = htf_fp_bar, y1 = htf_h2, x2 = bar_index, y2 = htf_h2, color = htf_line_color, width = htf_line_width)
 
-if m15_is_dn_fp and m15_t2 != m15_last_dn_t and not na(m15_fp_bar)
-    m15_last_dn_t := m15_t2
-    m15_dn_bar := m15_fp_bar
-    m15_dn_px := m15_l2
-    if not na(m15_dn_line)
-        line.delete(m15_dn_line)
-    m15_dn_line := line.new(x1 = m15_fp_bar, y1 = m15_l2, x2 = bar_index, y2 = m15_l2, color = color.red, width = 2)
+if htf_is_dn_fp and htf_t2 != htf_last_dn_t and not na(htf_fp_bar)
+    htf_last_dn_t := htf_t2
+    htf_dn_bar := htf_fp_bar
+    htf_dn_px := htf_l2
+    if not na(htf_dn_line)
+        line.delete(htf_dn_line)
+    htf_dn_line := line.new(x1 = htf_fp_bar, y1 = htf_l2, x2 = bar_index, y2 = htf_l2, color = htf_line_color, width = htf_line_width)
 
 // 与分形检测一致：每根新 K 线把线右端延伸到当前 bar
-if not na(m15_up_line)
-    line.set_x2(m15_up_line, bar_index)
-if not na(m15_dn_line)
-    line.set_x2(m15_dn_line, bar_index)
+if not na(htf_up_line)
+    line.set_x2(htf_up_line, bar_index)
+if not na(htf_dn_line)
+    line.set_x2(htf_dn_line, bar_index)
 
 // 15s 分形检测窗口的左边界 A：
-//   最近一个上分型点（m15_up_bar）与最近一个下分型点（m15_dn_bar）中更靠左（更早）的那个
+//   最近一个上分型点（htf_up_bar）与最近一个下分型点（htf_dn_bar）中更靠左（更早）的那个
 //   两者都不存在时 na → 不过滤、全部展示（边界视为图表最开头）；只有一个时就用已存在的那个
 int fp_window_start = na
-if not na(m15_up_bar) and not na(m15_dn_bar)
-    fp_window_start := m15_up_bar < m15_dn_bar ? m15_up_bar : m15_dn_bar
-else if not na(m15_up_bar)
-    fp_window_start := m15_up_bar
-else if not na(m15_dn_bar)
-    fp_window_start := m15_dn_bar
+if not na(htf_up_bar) and not na(htf_dn_bar)
+    fp_window_start := htf_up_bar < htf_dn_bar ? htf_up_bar : htf_dn_bar
+else if not na(htf_up_bar)
+    fp_window_start := htf_up_bar
+else if not na(htf_dn_bar)
+    fp_window_start := htf_dn_bar
 
 // 当前 bar 对应的 15s 分形点（bar_index - fp）是否落在窗口内（含边界 A 本身）
 bool fp_in_window = na(fp_window_start) or (bar_index - fp) >= fp_window_start
@@ -153,7 +154,7 @@ Fractal cur_fp = na
 if lowFractal
     bar_idx = bar_index - fp
     fp_total += 1
-    // 只记录窗口（15m 分型点 A 及右侧）内的分型；窗口左侧不创建图形、不入数组
+    // 只记录窗口（大周期分型点 A 及右侧）内的分型；窗口左侧不创建图形、不入数组
     if fp_in_window
         price = low[fp]
         line_fp = line.new(x1 =bar_idx, y1 = price, x2 = bar_index, y2 = price, color = fp_line_color, width = 1)
@@ -251,13 +252,7 @@ if array.size(sw_now) > fp_sweep_show
     kept := kept2
 fp_list := kept
 
-// 自管上限：超过 fp_keep_max 时从最旧的开始移除（其 line/label 此时一定仍有效）
-while array.size(fp_list) > fp_keep_max
-    fp_old = array.shift(fp_list)
-    if not na(fp_old.line_fp)
-        line.delete(fp_old.line_fp)
-    if not na(fp_old.label_fp)
-        label.delete(fp_old.label_fp)
+// （原 fp_keep_max 自管上限已按要求移除：窗口内能画多少画多少，上限由 TradingView 硬限 500 条线兜底）
 
 plotshape(lowFractal and fp_in_window, style=shape.triangleup, location=location.belowbar, offset=-fp, color=color.white)
 plotshape(highFractal and fp_in_window, style=shape.triangledown, location=location.abovebar, offset=-fp, color=color.black)
@@ -536,20 +531,20 @@ var table dbg_tbl = table.new(position.top_right, 1, 6, bgcolor = color.new(colo
 if dbg_show and barstate.islast
     color tc = color.black
     sz = size.small
-    string up_txt = na(m15_last_up_t) or m15_last_up_t == 0 ? "-" : str.format_time(m15_last_up_t, "HH:mm:ss", "America/New_York") + " @ " + str.tostring(m15_up_px, format.mintick)
-    string dn_txt = na(m15_last_dn_t) or m15_last_dn_t == 0 ? "-" : str.format_time(m15_last_dn_t, "HH:mm:ss", "America/New_York") + " @ " + str.tostring(m15_dn_px, format.mintick)
+    string up_txt = na(htf_last_up_t) or htf_last_up_t == 0 ? "-" : str.format_time(htf_last_up_t, "HH:mm:ss", "America/New_York") + " @ " + str.tostring(htf_up_px, format.mintick)
+    string dn_txt = na(htf_last_dn_t) or htf_last_dn_t == 0 ? "-" : str.format_time(htf_last_dn_t, "HH:mm:ss", "America/New_York") + " @ " + str.tostring(htf_dn_px, format.mintick)
     string win_txt = "无（不过滤，全部展示）"
     if not na(fp_window_start)
-        int wt = fp_window_start == m15_up_bar ? m15_last_up_t : m15_last_dn_t
+        int wt = fp_window_start == htf_up_bar ? htf_last_up_t : htf_last_dn_t
         win_txt := str.format_time(wt, "HH:mm:ss", "America/New_York") + "  (bar_index " + str.tostring(fp_window_start) + ")"
     int dd_sweep = 0
     for dd in fp_list
         if dd.is_sweep
             dd_sweep += 1
     int dd_unsweep = array.size(fp_list) - dd_sweep
-    table.cell(dbg_tbl, 0, 0, "iFVG 分型窗口调试（新版 ffa051f+）", text_color = tc, text_size = sz)
-    table.cell(dbg_tbl, 0, 1, "15m 上分型: " + up_txt, text_color = tc, text_size = sz)
-    table.cell(dbg_tbl, 0, 2, "15m 下分型: " + dn_txt, text_color = tc, text_size = sz)
+    table.cell(dbg_tbl, 0, 0, "iFVG 分型窗口调试（大分形周期版）", text_color = tc, text_size = sz)
+    table.cell(dbg_tbl, 0, 1, "大周期上分型: " + up_txt, text_color = tc, text_size = sz)
+    table.cell(dbg_tbl, 0, 2, "大周期下分型: " + dn_txt, text_color = tc, text_size = sz)
     table.cell(dbg_tbl, 0, 3, "记录起点 A: " + win_txt, text_color = tc, text_size = sz)
     table.cell(dbg_tbl, 0, 4, "窗口内 15s 分型: 未清扫 " + str.tostring(dd_unsweep) + " / 已清扫 " + str.tostring(dd_sweep), text_color = tc, text_size = sz)
     table.cell(dbg_tbl, 0, 5, "全历史累计识别(仅计数): " + str.tostring(fp_total), text_color = tc, text_size = sz)
