@@ -2,11 +2,84 @@
 indicator("iFVG 策略", shorttitle="iFVG 策略", format=format.price, precision=0, overlay=true)
 // Define "fp" as the number of periods and keep a minimum value of 1 for error handling.
 fp = input.int(group = "Fractal", title="Fractal Periods", defval=1, minval=1)
-fractal_max = input.int(group = "Fractal", title="未清扫最多显示 N 个", defval=20, minval=2, maxval = 100)
-sweep_fractal_max = input.int(group = "Fractal", title="已清扫最多显示 N 个", defval=10, minval=2, maxval = 100)
 fp_line_color = input.color(group = "Fractal", title="Fractal color", defval=color.black)
 risk = input.int(group = "计算", title="Risk", defval=400, minval=1)
 tick_price = input.float(group = "计算", title="tick_price", defval=0.5, minval=0.1, step=0.1)
+
+
+// ------------ 15m 3K 分形（当前 15 分钟级别，红色线向右延伸，并决定 15s 分形检测窗口的左边界）
+// 图表运行在 15s 级别，这里用 request.security 取 15m 已收盘 K 线做 3K 分形判定：
+//   上分型：中间 15m K 线高点同时高于左右相邻两根
+//   下分型：中间 15m K 线低点同时低于左右相邻两根
+// 只记住最近一个上分型点和一个下分型点：各画一条红色水平线向右延伸，并取两者中更靠左者作为 15s 分形显示的左边界 A。
+m15_tf = input.timeframe("15", "15m 分形周期", group = "15m 分形")
+
+// lookahead_on + 历史偏移 [1]/[2]/[3] 为非重绘写法：取到的始终是最近 3 根"已收盘"的 15m K 线
+//   m15_h1/m15_l1 = N-1（最近一根已收盘 15m）；m15_h2/m15_l2 = N-2（分形候选）；m15_h3/m15_l3 = N-3
+//   m15_t2 = 分形候选那根 15m K 线的开盘时间（用于去重与定位）
+[m15_h1, m15_h2, m15_h3, m15_l1, m15_l2, m15_l3, m15_t2] = request.security(
+  syminfo.tickerid, m15_tf,
+  [high[1], high[2], high[3], low[1], low[2], low[3], time[2]],
+  lookahead = barmerge.lookahead_on)
+
+// 记录最近几个 15m 周期起点对应的图表 bar_index，把 15m 分形 K 线映射到 15s 图表横坐标
+var int[] m15_start_times = array.new_int()
+var int[] m15_start_bars = array.new_int()
+if timeframe.change(m15_tf)
+    array.push(m15_start_times, time(m15_tf))
+    array.push(m15_start_bars, bar_index)
+    if array.size(m15_start_times) > 5
+        array.shift(m15_start_times)
+        array.shift(m15_start_bars)
+
+var line m15_up_line = na        // 最近一个 15m 上分型点：红线
+var line m15_dn_line = na        // 最近一个 15m 下分型点：红线
+var int m15_last_up_t = 0        // 上分型点所在 15m K 线时间（去重）
+var int m15_last_dn_t = 0        // 下分型点所在 15m K 线时间（去重）
+var int m15_up_bar = na          // 上分型点在图表上的 bar_index（分形所在 15m K 线的第一根 15s K）
+var int m15_dn_bar = na          // 下分型点在图表上的 bar_index
+
+m15_is_up_fp = not na(m15_h2) and m15_h2 > m15_h1 and m15_h2 > m15_h3
+m15_is_dn_fp = not na(m15_l2) and m15_l2 < m15_l1 and m15_l2 < m15_l3
+
+m15_pos = array.indexof(m15_start_times, m15_t2)
+int m15_fp_bar = na
+if m15_pos >= 0
+    m15_fp_bar := array.get(m15_start_bars, m15_pos)
+
+if m15_is_up_fp and m15_t2 != m15_last_up_t and not na(m15_fp_bar)
+    m15_last_up_t := m15_t2
+    m15_up_bar := m15_fp_bar
+    if not na(m15_up_line)
+        line.delete(m15_up_line)
+    m15_up_line := line.new(x1 = m15_fp_bar, y1 = m15_h2, x2 = bar_index, y2 = m15_h2, color = color.red, width = 2)
+
+if m15_is_dn_fp and m15_t2 != m15_last_dn_t and not na(m15_fp_bar)
+    m15_last_dn_t := m15_t2
+    m15_dn_bar := m15_fp_bar
+    if not na(m15_dn_line)
+        line.delete(m15_dn_line)
+    m15_dn_line := line.new(x1 = m15_fp_bar, y1 = m15_l2, x2 = bar_index, y2 = m15_l2, color = color.red, width = 2)
+
+// 与分形检测一致：每根新 K 线把线右端延伸到当前 bar
+if not na(m15_up_line)
+    line.set_x2(m15_up_line, bar_index)
+if not na(m15_dn_line)
+    line.set_x2(m15_dn_line, bar_index)
+
+// 15s 分形检测窗口的左边界 A：
+//   最近一个上分型点（m15_up_bar）与最近一个下分型点（m15_dn_bar）中更靠左（更早）的那个
+//   两者都不存在时 na → 不过滤、全部展示（边界视为图表最开头）；只有一个时就用已存在的那个
+int fp_window_start = na
+if not na(m15_up_bar) and not na(m15_dn_bar)
+    fp_window_start := m15_up_bar < m15_dn_bar ? m15_up_bar : m15_dn_bar
+else if not na(m15_up_bar)
+    fp_window_start := m15_up_bar
+else if not na(m15_dn_bar)
+    fp_window_start := m15_dn_bar
+
+// 当前 bar 对应的 15s 分形点（bar_index - fp）是否落在窗口内（含边界 A 本身）
+bool fp_in_window = na(fp_window_start) or (bar_index - fp) >= fp_window_start
 
 
 // 变量
@@ -73,66 +146,73 @@ Fractal cur_fp = na
 
 if lowFractal
     bar_idx = bar_index - fp
-    price = low[fp]
-    line_fp = line.new(x1 =bar_idx, y1 = price, x2 = bar_index, y2 = price, color = fp_line_color, width = 1)
-    label_fp = label.new(
-        x = bar_index, y = price, 
-        xloc = xloc.bar_index, yloc = yloc.price, 
-        text = str.tostring(price), 
-        style = label.style_label_left, 
-        textcolor = color.black, 
-        color = color.new(color.white, 100)
-    )
-    cur_fp := Fractal.new(line_fp, label_fp, bar_idx, price, true)
-    array.push(fractals, cur_fp)
+    // 只记录窗口（15m 分型点 A 及右侧）内的分型；窗口左侧不创建图形、不入数组
+    if fp_in_window
+        price = low[fp]
+        line_fp = line.new(x1 =bar_idx, y1 = price, x2 = bar_index, y2 = price, color = fp_line_color, width = 1)
+        label_fp = label.new(
+            x = bar_index, y = price, 
+            xloc = xloc.bar_index, yloc = yloc.price, 
+            text = str.tostring(price), 
+            style = label.style_label_left, 
+            textcolor = color.black, 
+            color = color.new(color.white, 100)
+        )
+        cur_fp := Fractal.new(line_fp, label_fp, bar_idx, price, true)
+        array.push(fractals, cur_fp)
 if highFractal
     bar_idx = bar_index - fp
-    price = high[fp]
-    line_fp = line.new(x1 =bar_idx, y1 = price, x2 = bar_index, y2 = price, color = fp_line_color, width = 1)
-    label_fp = label.new(
-        x = bar_index, y = price, 
-        xloc = xloc.bar_index, yloc = yloc.price, 
-        text = str.tostring(price), 
-        style = label.style_label_left, 
-        textcolor = color.black, 
-        color = color.new(color.white, 100)
-    )
-    cur_fp := Fractal.new(line_fp, label_fp, bar_idx, price, false)
-    array.push(fractals, cur_fp)
+    if fp_in_window
+        price = high[fp]
+        line_fp = line.new(x1 =bar_idx, y1 = price, x2 = bar_index, y2 = price, color = fp_line_color, width = 1)
+        label_fp = label.new(
+            x = bar_index, y = price, 
+            xloc = xloc.bar_index, yloc = yloc.price, 
+            text = str.tostring(price), 
+            style = label.style_label_left, 
+            textcolor = color.black, 
+            color = color.new(color.white, 100)
+        )
+        cur_fp := Fractal.new(line_fp, label_fp, bar_idx, price, false)
+        array.push(fractals, cur_fp)
     
 Fractal[] new_fractals = array.new<Fractal>()
 while fractals.size() > 0
     fractal = fractals.shift()
-    fractal.line_fp.set_x2(bar_index)
-    fractal.label_fp.set_x(bar_index)
-    if fractal.price < math.max(high, high[1]) and fractal.price > math.min(low, low[1])
-        fractal.is_sweep := true
-        fractal.sweep_bar_idx := bar_index
-        fractal.line_fp.set_style(line.style_dashed)
-        label.delete(fractal.label_fp)
-    if fractal.is_sweep 
-        sweep_fractals.push(fractal)
-    else      
-        new_fractals.push(fractal)
-
-while array.size(new_fractals) > fractal_max
-    old_f = array.shift(new_fractals)
-    if not na(old_f.line_fp)
-        line.delete(old_f.line_fp)
-    if not na(old_f.label_fp)
-        label.delete(old_f.label_fp)
+    // 窗口左边界 A 右移后，落在 A 左侧的旧分型从图表与记录中一并移除
+    if not na(fp_window_start) and fractal.bar_idx < fp_window_start
+        if not na(fractal.line_fp)
+            line.delete(fractal.line_fp)
+        if not na(fractal.label_fp)
+            label.delete(fractal.label_fp)
+    else
+        fractal.line_fp.set_x2(bar_index)
+        fractal.label_fp.set_x(bar_index)
+        if fractal.price < math.max(high, high[1]) and fractal.price > math.min(low, low[1])
+            fractal.is_sweep := true
+            fractal.sweep_bar_idx := bar_index
+            fractal.line_fp.set_style(line.style_dashed)
+            label.delete(fractal.label_fp)
+        if fractal.is_sweep
+            sweep_fractals.push(fractal)
+        else
+            new_fractals.push(fractal)
 fractals := new_fractals
 
-while array.size(sweep_fractals) > sweep_fractal_max
-    old_f = array.shift(sweep_fractals)
-    if not na(old_f.line_fp)
-        line.delete(old_f.line_fp)
-    if not na(old_f.label_fp)
-        label.delete(old_f.label_fp)
+// 已清扫分形同样受窗口限制：A 右移后移除左侧旧记录（不再有数量上限，范围完全由窗口决定）
+Fractal[] kept_sweeps = array.new<Fractal>()
+for sf in sweep_fractals
+    if not na(fp_window_start) and sf.bar_idx < fp_window_start
+        if not na(sf.line_fp)
+            line.delete(sf.line_fp)
+        if not na(sf.label_fp)
+            label.delete(sf.label_fp)
+    else
+        kept_sweeps.push(sf)
+sweep_fractals := kept_sweeps
 
-    
-plotshape(lowFractal, style=shape.triangleup, location=location.belowbar, offset=-fp, color=color.white)
-plotshape(highFractal, style=shape.triangledown, location=location.abovebar, offset=-fp, color=color.black)
+plotshape(lowFractal and fp_in_window, style=shape.triangleup, location=location.belowbar, offset=-fp, color=color.white)
+plotshape(highFractal and fp_in_window, style=shape.triangledown, location=location.abovebar, offset=-fp, color=color.black)
 
 if lowFractal
     if G.lastSet != "down" or low[fp] < G.lowFractal
@@ -401,59 +481,3 @@ if is930
 //     textcolor=color.black,
 //     text="9:30"
 // )
-
-// ------------ 15m 3K 分形（当前 15 分钟级别，红线向右延伸）
-// 图表运行在 15s 级别，这里用 request.security 取 15m 已收盘 K 线做 3K 分形判定：
-//   上分型：中间 15m K 线高点同时高于左右相邻两根
-//   下分型：中间 15m K 线低点同时低于左右相邻两根
-// 只保留最近一个上分型点和一个下分型点，各画一条红色水平线，随新 K 线向右延伸。
-m15_tf = input.timeframe("15", "15m 分形周期", group = "15m 分形")
-
-// lookahead_on + 历史偏移 [1]/[2]/[3] 为非重绘写法：取到的始终是最近 3 根"已收盘"的 15m K 线
-//   m15_h1/m15_l1 = N-1（最近一根已收盘 15m）；m15_h2/m15_l2 = N-2（分形候选）；m15_h3/m15_l3 = N-3
-//   m15_t2 = 分形候选那根 15m K 线的开盘时间（用于去重与定位）
-[m15_h1, m15_h2, m15_h3, m15_l1, m15_l2, m15_l3, m15_t2] = request.security(
-  syminfo.tickerid, m15_tf,
-  [high[1], high[2], high[3], low[1], low[2], low[3], time[2]],
-  lookahead = barmerge.lookahead_on)
-
-// 记录最近几个 15m 周期起点对应的图表 bar_index，把 15m 分形 K 线映射到 15s 图表横坐标
-var int[] m15_start_times = array.new_int()
-var int[] m15_start_bars = array.new_int()
-if timeframe.change(m15_tf)
-    array.push(m15_start_times, time(m15_tf))
-    array.push(m15_start_bars, bar_index)
-    if array.size(m15_start_times) > 5
-        array.shift(m15_start_times)
-        array.shift(m15_start_bars)
-
-var line m15_up_line = na
-var line m15_dn_line = na
-var int m15_last_up_t = 0
-var int m15_last_dn_t = 0
-
-m15_is_up_fp = not na(m15_h2) and m15_h2 > m15_h1 and m15_h2 > m15_h3
-m15_is_dn_fp = not na(m15_l2) and m15_l2 < m15_l1 and m15_l2 < m15_l3
-
-m15_pos = array.indexof(m15_start_times, m15_t2)
-int m15_fp_bar = na
-if m15_pos >= 0
-    m15_fp_bar := array.get(m15_start_bars, m15_pos)
-
-if m15_is_up_fp and m15_t2 != m15_last_up_t and not na(m15_fp_bar)
-    m15_last_up_t := m15_t2
-    if not na(m15_up_line)
-        line.delete(m15_up_line)
-    m15_up_line := line.new(x1 = m15_fp_bar, y1 = m15_h2, x2 = bar_index, y2 = m15_h2, color = color.red, width = 2)
-
-if m15_is_dn_fp and m15_t2 != m15_last_dn_t and not na(m15_fp_bar)
-    m15_last_dn_t := m15_t2
-    if not na(m15_dn_line)
-        line.delete(m15_dn_line)
-    m15_dn_line := line.new(x1 = m15_fp_bar, y1 = m15_l2, x2 = bar_index, y2 = m15_l2, color = color.red, width = 2)
-
-// 与分形检测一致：每根新 K 线把线右端延伸到当前 bar
-if not na(m15_up_line)
-    line.set_x2(m15_up_line, bar_index)
-if not na(m15_dn_line)
-    line.set_x2(m15_dn_line, bar_index)
