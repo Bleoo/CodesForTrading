@@ -208,23 +208,42 @@ for f in fp_list
             f.label_fp := na          // 标签已删，置空避免再次删除（防句柄失效）
         kept.push(f)
 
-// 已清扫分型：只保留最近 fp_sweep_show 个（默认 10），更早的虚线从图表删除并移出记录
-int sweep_cnt = 0
+// 已清扫分型：只保留"最近被清扫"的 fp_sweep_show 个（默认 10）—— 按清扫时间 sweep_bar_idx 排序，不按生成时间
+Fractal[] sw_now = array.new<Fractal>()
 for fc in kept
     if fc.is_sweep
-        sweep_cnt += 1
-if sweep_cnt > fp_sweep_show
-    int to_drop = sweep_cnt - fp_sweep_show
+        sw_now.push(fc)
+if array.size(sw_now) > fp_sweep_show
+    // 取第 fp_sweep_show 新的清扫 bar 作为门槛（ascending 排序后取倒数第 N 个）
+    int[] sw_t = array.new_int()
+    for fs in sw_now
+        sw_t.push(fs.sweep_bar_idx)
+    array.sort(sw_t, order.ascending)
+    int cut_t = array.get(sw_t, array.size(sw_t) - fp_sweep_show)
+    // 严格晚于门槛的必留；与门槛同一根 bar 被清扫的按生成先后补足剩余名额
+    int newer_n = 0
+    for fs in sw_now
+        if fs.sweep_bar_idx > cut_t
+            newer_n += 1
+    int tie_left = fp_sweep_show - newer_n
     Fractal[] kept2 = array.new<Fractal>()
     for fd in kept
-        if to_drop > 0 and fd.is_sweep
+        bool keep_fd = true
+        if fd.is_sweep
+            if fd.sweep_bar_idx < cut_t
+                keep_fd := false
+            else if fd.sweep_bar_idx == cut_t
+                if tie_left > 0
+                    tie_left -= 1
+                else
+                    keep_fd := false
+        if keep_fd
+            kept2.push(fd)
+        else
             if not na(fd.line_fp)
                 line.delete(fd.line_fp)
             if not na(fd.label_fp)
                 label.delete(fd.label_fp)
-            to_drop -= 1
-        else
-            kept2.push(fd)
     kept := kept2
 fp_list := kept
 
