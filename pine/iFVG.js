@@ -1,5 +1,5 @@
 //@version=6
-indicator("iFVG 策略", shorttitle="iFVG 策略", format=format.price, precision=0, overlay=true)
+indicator("iFVG 策略", shorttitle="iFVG 策略", format=format.price, precision=0, overlay=true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 500)
 // Define "fp" as the number of periods and keep a minimum value of 1 for error handling.
 fp = input.int(group = "Fractal", title="Fractal Periods", defval=1, minval=1)
 fp_keep_max = input.int(group = "Fractal", title="最多绘制分型线 N 条（自管上限，TradingView 硬限 500 条）", defval=320, minval=50, maxval=460)
