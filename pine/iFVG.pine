@@ -401,3 +401,59 @@ if is930
 //     textcolor=color.black,
 //     text="9:30"
 // )
+
+// ------------ 15m 3K 分形（当前 15 分钟级别，红线向右延伸）
+// 图表运行在 15s 级别，这里用 request.security 取 15m 已收盘 K 线做 3K 分形判定：
+//   上分型：中间 15m K 线高点同时高于左右相邻两根
+//   下分型：中间 15m K 线低点同时低于左右相邻两根
+// 只保留最近一个上分型点和一个下分型点，各画一条红色水平线，随新 K 线向右延伸。
+m15_tf = input.timeframe("15", "15m 分形周期", group = "15m 分形")
+
+// lookahead_on + 历史偏移 [1]/[2]/[3] 为非重绘写法：取到的始终是最近 3 根"已收盘"的 15m K 线
+//   m15_h1/m15_l1 = N-1（最近一根已收盘 15m）；m15_h2/m15_l2 = N-2（分形候选）；m15_h3/m15_l3 = N-3
+//   m15_t2 = 分形候选那根 15m K 线的开盘时间（用于去重与定位）
+[m15_h1, m15_h2, m15_h3, m15_l1, m15_l2, m15_l3, m15_t2] = request.security(
+  syminfo.tickerid, m15_tf,
+  [high[1], high[2], high[3], low[1], low[2], low[3], time[2]],
+  lookahead = barmerge.lookahead_on)
+
+// 记录最近几个 15m 周期起点对应的图表 bar_index，把 15m 分形 K 线映射到 15s 图表横坐标
+var int[] m15_start_times = array.new_int()
+var int[] m15_start_bars = array.new_int()
+if timeframe.change(m15_tf)
+    array.push(m15_start_times, time(m15_tf))
+    array.push(m15_start_bars, bar_index)
+    if array.size(m15_start_times) > 5
+        array.shift(m15_start_times)
+        array.shift(m15_start_bars)
+
+var line m15_up_line = na
+var line m15_dn_line = na
+var int m15_last_up_t = 0
+var int m15_last_dn_t = 0
+
+m15_is_up_fp = not na(m15_h2) and m15_h2 > m15_h1 and m15_h2 > m15_h3
+m15_is_dn_fp = not na(m15_l2) and m15_l2 < m15_l1 and m15_l2 < m15_l3
+
+m15_pos = array.indexof(m15_start_times, m15_t2)
+int m15_fp_bar = na
+if m15_pos >= 0
+    m15_fp_bar := array.get(m15_start_bars, m15_pos)
+
+if m15_is_up_fp and m15_t2 != m15_last_up_t and not na(m15_fp_bar)
+    m15_last_up_t := m15_t2
+    if not na(m15_up_line)
+        line.delete(m15_up_line)
+    m15_up_line := line.new(x1 = m15_fp_bar, y1 = m15_h2, x2 = bar_index, y2 = m15_h2, color = color.red, width = 2)
+
+if m15_is_dn_fp and m15_t2 != m15_last_dn_t and not na(m15_fp_bar)
+    m15_last_dn_t := m15_t2
+    if not na(m15_dn_line)
+        line.delete(m15_dn_line)
+    m15_dn_line := line.new(x1 = m15_fp_bar, y1 = m15_l2, x2 = bar_index, y2 = m15_l2, color = color.red, width = 2)
+
+// 与分形检测一致：每根新 K 线把线右端延伸到当前 bar
+if not na(m15_up_line)
+    line.set_x2(m15_up_line, bar_index)
+if not na(m15_dn_line)
+    line.set_x2(m15_dn_line, bar_index)
