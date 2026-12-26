@@ -3,6 +3,7 @@ indicator("iFVG 策略", shorttitle="iFVG 策略", format=format.price, precisio
 // Define "fp" as the number of periods and keep a minimum value of 1 for error handling.
 fp = input.int(group = "Fractal", title="Fractal Periods", defval=1, minval=1)
 fp_keep_max = input.int(group = "Fractal", title="最多绘制分型线 N 条（自管上限，TradingView 硬限 500 条）", defval=320, minval=50, maxval=460)
+fp_sweep_show = input.int(group = "Fractal", title="已清扫分型最多显示 N 个（只留最近 N 个）", defval=10, minval=1, maxval=100)
 fp_line_color = input.color(group = "Fractal", title="Fractal color", defval=color.black)
 risk = input.int(group = "计算", title="Risk", defval=400, minval=1)
 tick_price = input.float(group = "计算", title="tick_price", defval=0.5, minval=0.1, step=0.1)
@@ -206,6 +207,25 @@ for f in fp_list
             label.delete(f.label_fp)
             f.label_fp := na          // 标签已删，置空避免再次删除（防句柄失效）
         kept.push(f)
+
+// 已清扫分型：只保留最近 fp_sweep_show 个（默认 10），更早的虚线从图表删除并移出记录
+int sweep_cnt = 0
+for fc in kept
+    if fc.is_sweep
+        sweep_cnt += 1
+if sweep_cnt > fp_sweep_show
+    int to_drop = sweep_cnt - fp_sweep_show
+    Fractal[] kept2 = array.new<Fractal>()
+    for fd in kept
+        if to_drop > 0 and fd.is_sweep
+            if not na(fd.line_fp)
+                line.delete(fd.line_fp)
+            if not na(fd.label_fp)
+                label.delete(fd.label_fp)
+            to_drop -= 1
+        else
+            kept2.push(fd)
+    kept := kept2
 fp_list := kept
 
 // 自管上限：超过 fp_keep_max 时从最旧的开始移除（其 line/label 此时一定仍有效）
