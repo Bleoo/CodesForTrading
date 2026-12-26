@@ -38,6 +38,9 @@ var int m15_last_up_t = 0        // 上分型点所在 15m K 线时间（去重�
 var int m15_last_dn_t = 0        // 下分型点所在 15m K 线时间（去重）
 var int m15_up_bar = na          // 上分型点在图表上的 bar_index（分形所在 15m K 线的第一根 15s K）
 var int m15_dn_bar = na          // 下分型点在图表上的 bar_index
+var float m15_up_px = na         // 上分型点价格（该 15m K 的高点）
+var float m15_dn_px = na         // 下分型点价格（该 15m K 的低点）
+var int fp_total = 0             // 全历史累计识别到的 15s 分型数（仅用于调试统计，不参与显示）
 
 m15_is_up_fp = not na(m15_h2) and m15_h2 > m15_h1 and m15_h2 > m15_h3
 m15_is_dn_fp = not na(m15_l2) and m15_l2 < m15_l1 and m15_l2 < m15_l3
@@ -50,6 +53,7 @@ if m15_pos >= 0
 if m15_is_up_fp and m15_t2 != m15_last_up_t and not na(m15_fp_bar)
     m15_last_up_t := m15_t2
     m15_up_bar := m15_fp_bar
+    m15_up_px := m15_h2
     if not na(m15_up_line)
         line.delete(m15_up_line)
     m15_up_line := line.new(x1 = m15_fp_bar, y1 = m15_h2, x2 = bar_index, y2 = m15_h2, color = color.red, width = 2)
@@ -57,6 +61,7 @@ if m15_is_up_fp and m15_t2 != m15_last_up_t and not na(m15_fp_bar)
 if m15_is_dn_fp and m15_t2 != m15_last_dn_t and not na(m15_fp_bar)
     m15_last_dn_t := m15_t2
     m15_dn_bar := m15_fp_bar
+    m15_dn_px := m15_l2
     if not na(m15_dn_line)
         line.delete(m15_dn_line)
     m15_dn_line := line.new(x1 = m15_fp_bar, y1 = m15_l2, x2 = bar_index, y2 = m15_l2, color = color.red, width = 2)
@@ -146,6 +151,7 @@ Fractal cur_fp = na
 
 if lowFractal
     bar_idx = bar_index - fp
+    fp_total += 1
     // 只记录窗口（15m 分型点 A 及右侧）内的分型；窗口左侧不创建图形、不入数组
     if fp_in_window
         price = low[fp]
@@ -162,6 +168,7 @@ if lowFractal
         array.push(fractals, cur_fp)
 if highFractal
     bar_idx = bar_index - fp
+    fp_total += 1
     if fp_in_window
         price = high[fp]
         line_fp = line.new(x1 =bar_idx, y1 = price, x2 = bar_index, y2 = price, color = fp_line_color, width = 1)
@@ -481,3 +488,22 @@ if is930
 //     textcolor=color.black,
 //     text="9:30"
 // )
+
+// ------------ 调试表（确认脚本版本与分型窗口状态；旧版脚本没有这张表）
+dbg_show = input.bool(true, "显示分型窗口调试表（版本自检）", group = "调试")
+var table dbg_tbl = table.new(position.top_right, 1, 6, bgcolor = color.new(color.white, 15), frame_width = 1, frame_color = color.gray)
+if dbg_show and barstate.islast
+    color tc = color.black
+    sz = size.small
+    string up_txt = na(m15_last_up_t) or m15_last_up_t == 0 ? "-" : str.format_time(m15_last_up_t, "HH:mm:ss", "America/New_York") + " @ " + str.tostring(m15_up_px, format.mintick)
+    string dn_txt = na(m15_last_dn_t) or m15_last_dn_t == 0 ? "-" : str.format_time(m15_last_dn_t, "HH:mm:ss", "America/New_York") + " @ " + str.tostring(m15_dn_px, format.mintick)
+    string win_txt = "无（不过滤，全部展示）"
+    if not na(fp_window_start)
+        int wt = fp_window_start == m15_up_bar ? m15_last_up_t : m15_last_dn_t
+        win_txt := str.format_time(wt, "HH:mm:ss", "America/New_York") + "  (bar_index " + str.tostring(fp_window_start) + ")"
+    table.cell(dbg_tbl, 0, 0, "iFVG 分型窗口调试（新版 2a8e878+）", text_color = tc, text_size = sz)
+    table.cell(dbg_tbl, 0, 1, "15m 上分型: " + up_txt, text_color = tc, text_size = sz)
+    table.cell(dbg_tbl, 0, 2, "15m 下分型: " + dn_txt, text_color = tc, text_size = sz)
+    table.cell(dbg_tbl, 0, 3, "记录起点 A: " + win_txt, text_color = tc, text_size = sz)
+    table.cell(dbg_tbl, 0, 4, "窗口内 15s 分型: 未清扫 " + str.tostring(array.size(fractals)) + " / 已清扫 " + str.tostring(array.size(sweep_fractals)), text_color = tc, text_size = sz)
+    table.cell(dbg_tbl, 0, 5, "全历史累计识别(仅计数): " + str.tostring(fp_total), text_color = tc, text_size = sz)
