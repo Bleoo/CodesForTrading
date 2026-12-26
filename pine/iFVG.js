@@ -197,15 +197,19 @@ for f in fp_list
         if not na(f.label_fp)
             label.delete(f.label_fp)
     else
-        f.line_fp.set_x2(bar_index)
-        if not na(f.label_fp)
-            f.label_fp.set_x(bar_index)
-        if not f.is_sweep and f.price < math.max(high, high[1]) and f.price > math.min(low, low[1])
-            f.is_sweep := true
-            f.sweep_bar_idx := bar_index
-            f.line_fp.set_style(line.style_dashed)
-            label.delete(f.label_fp)
-            f.label_fp := na          // 标签已删，置空避免再次删除（防句柄失效）
+        if f.is_sweep
+            // 已清扫：虚线只延伸到被清扫的那根 K 线（不是最新 K）
+            f.line_fp.set_x2(f.sweep_bar_idx)
+        else
+            f.line_fp.set_x2(bar_index)
+            if not na(f.label_fp)
+                f.label_fp.set_x(bar_index)
+            if f.price < math.max(high, high[1]) and f.price > math.min(low, low[1])
+                f.is_sweep := true
+                f.sweep_bar_idx := bar_index
+                f.line_fp.set_style(line.style_dashed)
+                label.delete(f.label_fp)
+                f.label_fp := na          // 标签已删，置空避免再次删除（防句柄失效）
         kept.push(f)
 
 // 已清扫分型：只保留"最近被清扫"的 fp_sweep_show 个（默认 10）—— 按清扫时间 sweep_bar_idx 排序，不按生成时间
