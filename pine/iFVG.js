@@ -2,6 +2,7 @@
 indicator("iFVG 策略", shorttitle="iFVG 策略", format=format.price, precision=0, overlay=true)
 // Define "fp" as the number of periods and keep a minimum value of 1 for error handling.
 fp = input.int(group = "Fractal", title="Fractal Periods", defval=1, minval=1)
+fp_keep_max = input.int(group = "Fractal", title="最多绘制分型线 N 条（自管上限，TradingView 硬限 500 条）", defval=320, minval=50, maxval=460)
 fp_line_color = input.color(group = "Fractal", title="Fractal color", defval=color.black)
 risk = input.int(group = "计算", title="Risk", defval=400, minval=1)
 tick_price = input.float(group = "计算", title="tick_price", defval=0.5, minval=0.1, step=0.1)
@@ -144,8 +145,7 @@ type Fractal
     bool is_sweep
     int sweep_bar_idx
 
-var Fractal[] fractals = array.new<Fractal>()
-var Fractal[] sweep_fractals = array.new<Fractal>()
+var Fractal[] fp_list = array.new<Fractal>()
 
 Fractal cur_fp = na
 
@@ -165,7 +165,7 @@ if lowFractal
             color = color.new(color.white, 100)
         )
         cur_fp := Fractal.new(line_fp, label_fp, bar_idx, price, true)
-        array.push(fractals, cur_fp)
+        array.push(fp_list, cur_fp)
 if highFractal
     bar_idx = bar_index - fp
     fp_total += 1
@@ -181,42 +181,40 @@ if highFractal
             color = color.new(color.white, 100)
         )
         cur_fp := Fractal.new(line_fp, label_fp, bar_idx, price, false)
-        array.push(fractals, cur_fp)
+        array.push(fp_list, cur_fp)
     
-Fractal[] new_fractals = array.new<Fractal>()
-while fractals.size() > 0
-    fractal = fractals.shift()
-    // 窗口左边界 A 右移后，落在 A 左侧的旧分型从图表与记录中一并移除
-    if not na(fp_window_start) and fractal.bar_idx < fp_window_start
-        if not na(fractal.line_fp)
-            line.delete(fractal.line_fp)
-        if not na(fractal.label_fp)
-            label.delete(fractal.label_fp)
+// 统一维护：边界裁剪 → 延伸/清扫判定 → 自管数量上限
+// 关键：任何时候脚本持有的 line/label 数量都必须低于 TradingView 的单脚本硬限（各 500）。
+//       一旦超限，系统会自动回收最旧对象，脚本手里的旧句柄失效/被复用；
+//       之后再对失效句柄调用 delete() 会误删其他对象（之前"分型有记录但线没了"就是这个原因）。
+Fractal[] kept = array.new<Fractal>()
+for f in fp_list
+    if not na(fp_window_start) and f.bar_idx < fp_window_start
+        // 窗口左边界 A 右移后，落在 A 左侧的旧分型从图表与记录中一并移除
+        if not na(f.line_fp)
+            line.delete(f.line_fp)
+        if not na(f.label_fp)
+            label.delete(f.label_fp)
     else
-        fractal.line_fp.set_x2(bar_index)
-        fractal.label_fp.set_x(bar_index)
-        if fractal.price < math.max(high, high[1]) and fractal.price > math.min(low, low[1])
-            fractal.is_sweep := true
-            fractal.sweep_bar_idx := bar_index
-            fractal.line_fp.set_style(line.style_dashed)
-            label.delete(fractal.label_fp)
-        if fractal.is_sweep
-            sweep_fractals.push(fractal)
-        else
-            new_fractals.push(fractal)
-fractals := new_fractals
+        f.line_fp.set_x2(bar_index)
+        if not na(f.label_fp)
+            f.label_fp.set_x(bar_index)
+        if not f.is_sweep and f.price < math.max(high, high[1]) and f.price > math.min(low, low[1])
+            f.is_sweep := true
+            f.sweep_bar_idx := bar_index
+            f.line_fp.set_style(line.style_dashed)
+            label.delete(f.label_fp)
+            f.label_fp := na          // 标签已删，置空避免再次删除（防句柄失效）
+        kept.push(f)
+fp_list := kept
 
-// 已清扫分形同样受窗口限制：A 右移后移除左侧旧记录（不再有数量上限，范围完全由窗口决定）
-Fractal[] kept_sweeps = array.new<Fractal>()
-for sf in sweep_fractals
-    if not na(fp_window_start) and sf.bar_idx < fp_window_start
-        if not na(sf.line_fp)
-            line.delete(sf.line_fp)
-        if not na(sf.label_fp)
-            label.delete(sf.label_fp)
-    else
-        kept_sweeps.push(sf)
-sweep_fractals := kept_sweeps
+// 自管上限：超过 fp_keep_max 时从最旧的开始移除（其 line/label 此时一定仍有效）
+while array.size(fp_list) > fp_keep_max
+    fp_old = array.shift(fp_list)
+    if not na(fp_old.line_fp)
+        line.delete(fp_old.line_fp)
+    if not na(fp_old.label_fp)
+        label.delete(fp_old.label_fp)
 
 plotshape(lowFractal and fp_in_window, style=shape.triangleup, location=location.belowbar, offset=-fp, color=color.white)
 plotshape(highFractal and fp_in_window, style=shape.triangledown, location=location.abovebar, offset=-fp, color=color.black)
@@ -501,9 +499,14 @@ if dbg_show and barstate.islast
     if not na(fp_window_start)
         int wt = fp_window_start == m15_up_bar ? m15_last_up_t : m15_last_dn_t
         win_txt := str.format_time(wt, "HH:mm:ss", "America/New_York") + "  (bar_index " + str.tostring(fp_window_start) + ")"
-    table.cell(dbg_tbl, 0, 0, "iFVG 分型窗口调试（新版 2a8e878+）", text_color = tc, text_size = sz)
+    int dd_sweep = 0
+    for dd in fp_list
+        if dd.is_sweep
+            dd_sweep += 1
+    int dd_unsweep = array.size(fp_list) - dd_sweep
+    table.cell(dbg_tbl, 0, 0, "iFVG 分型窗口调试（新版 ffa051f+）", text_color = tc, text_size = sz)
     table.cell(dbg_tbl, 0, 1, "15m 上分型: " + up_txt, text_color = tc, text_size = sz)
     table.cell(dbg_tbl, 0, 2, "15m 下分型: " + dn_txt, text_color = tc, text_size = sz)
     table.cell(dbg_tbl, 0, 3, "记录起点 A: " + win_txt, text_color = tc, text_size = sz)
-    table.cell(dbg_tbl, 0, 4, "窗口内 15s 分型: 未清扫 " + str.tostring(array.size(fractals)) + " / 已清扫 " + str.tostring(array.size(sweep_fractals)), text_color = tc, text_size = sz)
+    table.cell(dbg_tbl, 0, 4, "窗口内 15s 分型: 未清扫 " + str.tostring(dd_unsweep) + " / 已清扫 " + str.tostring(dd_sweep), text_color = tc, text_size = sz)
     table.cell(dbg_tbl, 0, 5, "全历史累计识别(仅计数): " + str.tostring(fp_total), text_color = tc, text_size = sz)
