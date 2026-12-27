@@ -242,14 +242,21 @@ fp_list := kept
 plotshape(lowFractal and fp_in_window, style=shape.triangleup, location=location.belowbar, offset=-fp, color=color.white)
 plotshape(highFractal and fp_in_window, style=shape.triangledown, location=location.abovebar, offset=-fp, color=color.black)
 
+// G：记录最近一个分型的方向与极值（"up" 取更高、 "down" 取更低），上/下分型共用
+f_update_extreme(g, dir, val) =>
+    bool isLow = dir == "down"
+    float cur = isLow ? g.lowFractal : g.highFractal
+    if g.lastSet != dir or (isLow ? val < cur : val > cur)
+        g.lastSet := dir
+        if isLow
+            g.lowFractal := val
+        else
+            g.highFractal := val
+
 if lowFractal
-    if G.lastSet != "down" or low[fp] < G.lowFractal
-        G.lowFractal := low[fp]
-        G.lastSet := "down"
+    f_update_extreme(G, "down", low[fp])
 if highFractal
-    if G.lastSet != "up" or high[fp] > G.highFractal
-        G.highFractal := high[fp]
-        G.lastSet := "up"
+    f_update_extreme(G, "up", high[fp])
 
 diffUpRT = math.abs(close - math.max(high, G.highFractal))
 diffDownRT = math.abs(close - math.min(low, G.lowFractal))
@@ -349,62 +356,40 @@ if bar_index >= 2
 
 var line line_BE = na
 
-for [idx, fvg] in fvgs
+for fvg in fvgs
     if fvg.is_ifvg
         continue
     // 性能优化：SL 改为在 FVG 对象上增量维护（每根 K O(1)），替代原来对每个 FVG 每根 K 调用一次"动态长度"的 ta.highest / ta.lowest。
     // 原写法 ta.highest(bar_index - fvg.bar_idx - 1) 等价于"自 FVG 形成那根 K 起至当前 K 的最高价"，ta.lowest 同理取最低价；
-    // 这里对多头顶  math.max(SL, high)、空头顶 math.min(SL, low)，价格序列完全一致。
+    // 多头取 math.max(SL, high)、空头取 math.min(SL, low)，价格序列完全一致。
     fvg.SL := fvg.is_bull ? math.max(fvg.SL, high) : math.min(fvg.SL, low)
-    if fvg.is_bull
-        if close <= fvg.fvg_box.get_bottom()
-            fvg.fvg_box.set_right(bar_index)
-            if not fvg.is_too_small
-                fvg.fvg_box.set_bgcolor(ifvg_color)
-                fvg.fvg_box.set_border_color(ifvg_color)
-                fvg.label_size := label.new(
-                    x = fvg.bar_idx + 1, y = fvg.fvg_box.get_bottom(), 
-                    style = label.style_label_center, color = color.new(color.white, 100), 
-                    textcolor = color.black,
-                    text = str.tostring(math.abs(fvg.fvg_box.get_top() - fvg.fvg_box.get_bottom()))
-                )
-            fvg.is_ifvg := true
-            price_BE = close - (fvg.SL - close) * 0.2
-            if not na(line_BE)
-                line.delete(line_BE)
-            line_BE := line.new(
-                x1 = fvg.bar_idx, y1 = price_BE,
-                x2 = bar_index, y2 = price_BE,
-                color = color.yellow, width = 2, style = line.style_dotted
+    // 反转（iFVG）判定：多头 FVG 盘中跌破下沿 / 空头 FVG 盘中涨破上沿；上下两分支共用同一段处理
+    bool inverted = fvg.is_bull ? close <= fvg.fvg_box.get_bottom() : close >= fvg.fvg_box.get_top()
+    if inverted
+        float edge = fvg.is_bull ? fvg.fvg_box.get_bottom() : fvg.fvg_box.get_top()   // 触发边，也是缺口大小标签的锚点
+        fvg.fvg_box.set_right(bar_index)
+        if not fvg.is_too_small
+            fvg.fvg_box.set_bgcolor(ifvg_color)
+            fvg.fvg_box.set_border_color(ifvg_color)
+            fvg.label_size := label.new(
+                x = fvg.bar_idx + 1, y = edge,
+                style = label.style_label_center, color = color.new(color.white, 100),
+                textcolor = (fvg.is_bull ? color.black : color.white),
+                text = str.tostring(math.abs(fvg.fvg_box.get_top() - fvg.fvg_box.get_bottom()))
             )
-    else 
-        if close >= fvg.fvg_box.get_top()
-            fvg.fvg_box.set_right(bar_index)
-            if not fvg.is_too_small
-                fvg.fvg_box.set_bgcolor(ifvg_color)
-                fvg.fvg_box.set_border_color(ifvg_color)
-                fvg.label_size := label.new(
-                    x = fvg.bar_idx + 1, y = fvg.fvg_box.get_top(), 
-                    style = label.style_label_center, color = color.new(color.white, 100), 
-                    textcolor = color.white,
-                    text = str.tostring(math.abs(fvg.fvg_box.get_top() - fvg.fvg_box.get_bottom()))
-                )
-            fvg.is_ifvg := true
-            price_BE = close + (close - fvg.SL) * 0.2
-            if not na(line_BE)
-                line.delete(line_BE)
-            line_BE := line.new(
-                x1 = fvg.bar_idx, y1 = price_BE,
-                x2 = bar_index, y2 = price_BE,
-                color = color.yellow, width = 2, style = line.style_dashed
-            )
-    float diff = 0.00
-    if fvg.is_bull
-        diff := math.abs(fvg.fvg_box.get_bottom() - fvg.SL)
-        // diff := math.abs(fvg.fvg_box.get_bottom() - math.max(high, G.highFractal))
-    else
-        diff := math.abs(fvg.fvg_box.get_top() - fvg.SL)
-        // diff := math.abs(fvg.fvg_box.get_top() - math.min(low, G.lowFractal))
+        fvg.is_ifvg := true
+        // BE 参考价：多头 FVG 反转后 close − 20%×(SL−close)，空头 FVG 反转后 close + 20%×(close−SL)
+        float price_BE = fvg.is_bull ? close - (fvg.SL - close) * 0.2 : close + (close - fvg.SL) * 0.2
+        if not na(line_BE)
+            line.delete(line_BE)
+        line_BE := line.new(
+            x1 = fvg.bar_idx, y1 = price_BE,
+            x2 = bar_index, y2 = price_BE,
+            color = color.yellow, width = 2,
+            style = (fvg.is_bull ? line.style_dotted : line.style_dashed)
+        )
+    // 定仓数字：风险距离 = |缺口边缘 − SL|（多头用下沿、空头用上沿）；反转后框右端停在反转 K
+    float diff = math.abs((fvg.is_bull ? fvg.fvg_box.get_bottom() : fvg.fvg_box.get_top()) - fvg.SL)
     count = math.floor(risk / (diff / syminfo.mintick * tick_price))
     fvg.fvg_box.set_text(str.tostring(count))
     fvg.fvg_box.set_right(fvg.is_ifvg ? bar_index : bar_index + 1)
@@ -418,39 +403,30 @@ check_wick_color2 = input.color(color.red, "Check wick color 2", group = "Check"
 check_wick_color_width = input.int(4, "Check wick color width", group = "Check")
 
 var line line_wick = na
+
+// wick 检查：把上一根 K 的"主导影线"用粗竖线标出（红 = 影线 ≥ 对侧影线，黄 = 影线 ≥ 实体）；只保留最新一根
+// 上一根阳线看上影线、阴线看下影线；两个阈值都不过则不画
+float wick_end = na
+color wick_col = na
+if close[1] > open[1] // 上一根阳线
+    if high[1] - close[1] >= close[1] - low[1]
+        wick_col := check_wick_color2
+    else if high[1] - close[1] >= close[1] - open[1]
+        wick_col := check_wick_color1
+    wick_end := high[1]
+else if close[1] < open[1] // 上一根阴线
+    if close[1] - low[1] >= high[1] - close[1]
+        wick_col := check_wick_color2
+    else if close[1] - low[1] >= open[1] - close[1]
+        wick_col := check_wick_color1
+    wick_end := low[1]
+
 if not na(line_wick)
     line.delete(line_wick)
+    line_wick := na
+if not na(wick_col)
+    line_wick := line.new(x1 = bar_index - 1, y1 = close[1], x2 = bar_index - 1, y2 = wick_end, color = wick_col, width = check_wick_color_width)
 
-if close[1] > open[1] // up
-    if high[1] - close[1] >= close[1] - low[1]
-        line_wick := line.new(
-            x1 = bar_index-1, y1 = close[1], 
-            x2 = bar_index-1, y2 = high[1], 
-            color = check_wick_color2, 
-            width = check_wick_color_width
-        )
-    else if high[1] - close[1] >= close[1] - open[1]
-        line_wick := line.new(
-            x1 = bar_index-1, y1 = close[1], 
-            x2 = bar_index-1, y2 = high[1], 
-            color = check_wick_color1, 
-            width = check_wick_color_width
-        )
-else if close[1] < open[1] // down
-    if close[1] - low[1] >= high[1] - close[1]
-        line_wick := line.new(
-            x1 = bar_index-1, y1 = close[1], 
-            x2 = bar_index-1, y2 = low[1], 
-            color = check_wick_color2, 
-            width = check_wick_color_width
-        )
-    else if close[1] - low[1] >= open[1] - close[1]
-        line_wick := line.new(
-            x1 = bar_index-1, y1 = close[1], 
-            x2 = bar_index-1, y2 = low[1], 
-            color = check_wick_color1, 
-            width = check_wick_color_width
-        )
 
 // ------------- NY open
 is930 = request.security(
@@ -466,6 +442,11 @@ var int last930Index = na
 // var bool last930Up = false
 var line last930Line1 = na
 var line last930Line2 = na
+
+// 9:30 标注：x 固定在 9:30 那根 K、两点相差 1 tick + extend.right（保持用户原实现效果，上/下两条共用）
+f_930_line(y_a, y_b) =>
+    line.new(x1 = bar_index, y1 = y_a, x2 = bar_index, y2 = y_b, extend = extend.right, color = color.red, width = 1)
+
 if is930
     last930Index := bar_index
     // last930Up := close >= open
@@ -473,24 +454,8 @@ if is930
         line.delete(last930Line1)
     if not na(last930Line2)
         line.delete(last930Line2)
-    last930Line1 := line.new(
-        x1 = bar_index,
-        y1 = low - syminfo.mintick * 5,
-        x2 = bar_index,
-        y2 = low - syminfo.mintick * 6,
-        extend = extend.right,
-        color = color.red,
-        width = 1
-    )
-    last930Line2 := line.new(
-        x1 = bar_index,
-        y1 = high + syminfo.mintick * 5,
-        x2 = bar_index,
-        y2 = high + syminfo.mintick * 6,
-        extend = extend.right,
-        color = color.red,
-        width = 1
-    )
+    last930Line1 := f_930_line(low - syminfo.mintick * 5, low - syminfo.mintick * 6)
+    last930Line2 := f_930_line(high + syminfo.mintick * 5, high + syminfo.mintick * 6)
 
 // plotshape(
 //     bar_index == last930Index and not last930Up, 
