@@ -498,7 +498,7 @@ if is930
         color = color.red,
         width = 1
     )
-    last930Line1 := line.new(
+    last930Line2 := line.new(
         x1 = bar_index,
         y1 = high + syminfo.mintick * 5,
         x2 = bar_index,
