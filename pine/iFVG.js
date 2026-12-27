@@ -344,7 +344,7 @@ if bar_index >= 2
             xloc = xloc.bar_index, border_color = bgc, bgcolor = bgc
         )
         // 保存 metadata 到数组
-        fvg = FVG.new(b, na, bar_index - 2, is_bull_fvg or (not is_bear_fvg), false, to_samll)
+        fvg = FVG.new(b, na, bar_index - 2, is_bull_fvg or (not is_bear_fvg), false, to_samll, is_bull_fvg ? high : low)   // 末位 SL 初值：形成那根 K 的高/低点
         array.push(fvgs, fvg)
         if not to_samll
             normal_fvg_count += 1
@@ -367,11 +367,10 @@ var line line_BE = na
 for [idx, fvg] in fvgs
     if fvg.is_ifvg
         continue
-    sl = float(na)
-    if fvg.is_bull
-        sl := ta.highest(bar_index - fvg.bar_idx - 1)
-    else
-        sl := ta.lowest(bar_index - fvg.bar_idx - 1)
+    // 性能优化：SL 改为在 FVG 对象上增量维护（每根 K O(1)），替代原来对每个 FVG 每根 K 调用一次"动态长度"的 ta.highest / ta.lowest。
+    // 原写法 ta.highest(bar_index - fvg.bar_idx - 1) 等价于"自 FVG 形成那根 K 起至当前 K 的最高价"，ta.lowest 同理取最低价；
+    // 这里对多头顶  math.max(SL, high)、空头顶 math.min(SL, low)，价格序列完全一致。
+    fvg.SL := fvg.is_bull ? math.max(fvg.SL, high) : math.min(fvg.SL, low)
     if fvg.is_bull
         if close <= fvg.fvg_box.get_bottom()
             fvg.fvg_box.set_right(bar_index)
@@ -385,7 +384,7 @@ for [idx, fvg] in fvgs
                     text = str.tostring(math.abs(fvg.fvg_box.get_top() - fvg.fvg_box.get_bottom()))
                 )
             fvg.is_ifvg := true
-            price_BE = close - (sl - close) * 0.2
+            price_BE = close - (fvg.SL - close) * 0.2
             if not na(line_BE)
                 line.delete(line_BE)
             line_BE := line.new(
@@ -406,7 +405,7 @@ for [idx, fvg] in fvgs
                     text = str.tostring(math.abs(fvg.fvg_box.get_top() - fvg.fvg_box.get_bottom()))
                 )
             fvg.is_ifvg := true
-            price_BE = close + (close - sl) * 0.2
+            price_BE = close + (close - fvg.SL) * 0.2
             if not na(line_BE)
                 line.delete(line_BE)
             line_BE := line.new(
@@ -416,10 +415,10 @@ for [idx, fvg] in fvgs
             )
     float diff = 0.00
     if fvg.is_bull
-        diff := math.abs(fvg.fvg_box.get_bottom() - sl)
+        diff := math.abs(fvg.fvg_box.get_bottom() - fvg.SL)
         // diff := math.abs(fvg.fvg_box.get_bottom() - math.max(high, G.highFractal))
     else
-        diff := math.abs(fvg.fvg_box.get_top() - sl)
+        diff := math.abs(fvg.fvg_box.get_top() - fvg.SL)
         // diff := math.abs(fvg.fvg_box.get_top() - math.min(low, G.lowFractal))
     count = math.floor(risk / (diff / syminfo.mintick * tick_price))
     fvg.fvg_box.set_text(str.tostring(count))
