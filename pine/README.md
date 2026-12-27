@@ -7,7 +7,7 @@
 
 ---
 
-## 1. 当前版本行为（截至 commit `f91a8fc`，499 行）
+## 1. 当前版本行为（截至 commit `3b47cb6`，412 行）
 
 ### 1.1 大周期 3K 分形（文件顶部，约 L11–L75）
 - 输入（分组 `大分形周期`）：
@@ -55,9 +55,10 @@
 | 11 | FVG 反转块性能：每个 FVG 每根 K 调一次"动态长度"`ta.highest/lowest`（`ta.highest(bar_index - fvg.bar_idx - 1)`），且每根 K 遍历全部 FVG（含 small）重算并 `set_text/set_right` | 循环内动态长度 ta 调用开销大、写法不规范 | `bb2ec62`：`FVG.SL` 改为对象上**增量维护**（形成那根 K 初始化 `high`/`low`，之后多头顶 `math.max(SL, high)`、空头顶 `math.min(SL, low)`），与原"自 FVG 形成 K 起至当前 K 的极值"完全等价；已无 `ta.highest/ta.lowest` 调用 |
 | 12 | 代码重复：15s 分型建对象 low/high 两段重复、删 line+label 3 处重复、plateau 3K 判定 high/low 两段对称展开 | 维护成本高、易漏改 | `4b94582`：`f_is_3k_fp(s)`（low 传 `-low` 复用 high 比较，等价性证明见文件注释）、`f_new_fp(list,is_low,center_bar,fp_price)`、`f_drop_fp_label(item)`/`f_drop_fp_objects(item)`；净 -15 行 |
 | 13 | 去重第二批：wick 检查 4 个 `line.new` 分支、FVG 反转 bull/bear 两块、9:30 两条竖线、G 极值跟踪 low/high 两段 | 重复模式多、维护易漏 | `f91a8fc`：wick 合并为"算 `wick_col`/`wick_end` 后统一 `line.new`"；FVG 反转合并为单段（`inverted`/`edge`/`price_BE`/`style` 三元，bull=dotted、bear=dashed，textcolor 黑/白）；9:30 两线合并为 `f_930_line(y_a,y_b)`（x 固定 9:30 K、相差 1 tick + extend.right）；G 跟踪合并为 `f_update_extreme(g,dir,val)`；净 -35 行 |
+| 14 | 健壮性与清理（用户批准，**不含 9:30 改水平线**——用户明确"不是水平线，别动"） | ① 9:30 判定用同周期 `request.security` 冗余；② `htf_tf` 若 ≤ 图表周期无提示静默失效；③ `diff==0` 时 FVG 框显示 NaN；④ 冗余条件/死代码/未用字段；⑤ 命名与 `var` in if | `3b47cb6`：`is930` 改 `hour/minute/second(time,"America/New_York")` 直接判断；新增 `if timeframe.in_seconds(htf_tf) <= timeframe.in_seconds(): runtime.error(...)`；`count = diff>0 ? ... : na`、`text = na(count) ? "-" : ...`；删 `GlobalVar/G/f_update_extreme/diffUpRT..countDownRT`、RT 注释块、9:30 注释 plotshape、`last930Index/last930Up`、`Fractal.is_low`、未用 `idx`；`is_bull_fvg=low>high[2]`、`is_bear_fvg=high<low[2]`、`FVG.new(..., is_bull_fvg, ...)`、去 if 内 `var`；`to_samll→is_small`、`b→boxObj`、`bgc→boxColor`、字段 `is_too_small→is_small`。文件 499→412 行 |
 
 > 历史提交（仓库 `CodesForTrading`）：
-> `0eab73d` 新增 iFVG.pine → `c71eecf` 15m 3K 分形红线（非重绘）→ `88479cc` 改名 iFVG.js → `2a8e878` 15s 分形限定窗口 A、删 20/10 上限 → `ffa051f` 调试表 → `ba67b37` 统一 `fp_list` → `6cd0708` 清扫上限 10 → `b4380d1` 按清扫时间 → `64a6f03` 虚线止于清扫 K → `a8d03f2` `indicator` 加 500 上限 → `5c12989` 去 `fp_keep_max`/改名/线样式输入 → `7c96a26` README → `3d358eb` 用户修正 9:30 双线 → `bb2ec62` FVG SL 增量维护（性能）→ `4b94582` 去重重构（3K 判定/建对象/删对象 helper）→ `f91a8fc` 去重第二批（wick/FVG 反转/9:30/G）。
+> `0eab73d` 新增 iFVG.pine → `c71eecf` 15m 3K 分形红线（非重绘）→ `88479cc` 改名 iFVG.js → `2a8e878` 15s 分形限定窗口 A、删 20/10 上限 → `ffa051f` 调试表 → `ba67b37` 统一 `fp_list` → `6cd0708` 清扫上限 10 → `b4380d1` 按清扫时间 → `64a6f03` 虚线止于清扫 K → `a8d03f2` `indicator` 加 500 上限 → `5c12989` 去 `fp_keep_max`/改名/线样式输入 → `7c96a26` README → `3d358eb` 用户修正 9:30 双线 → `bb2ec62` FVG SL 增量维护（性能）→ `4b94582` 去重重构（3K 判定/建对象/删对象 helper）→ `f91a8fc` 去重第二批（wick/FVG 反转/9:30/G）→ `3b47cb6` 健壮性与清理（校验/去死代码/命名）。
 
 ---
 
@@ -90,7 +91,7 @@
 6. 改完必须提示用户：**粘贴 → 保存 → 看 Console 无报错 → 点"更新到图表"**；TV 上若有旧实例/多实例，图表行为可能像是"没生效"。
 7. 向用户交付只给两件事：仓库文件路径（`CodesForTrading/pine/iFVG.js`）+ 行数/关键版本特征；不要替用户操作 TradingView。
 
-## 5. 当前输入项清单（`f91a8fc`）
+## 5. 当前输入项清单（`3b47cb6`）
 
 | 分组 | 输入 | 默认 | 说明 |
 |---|---|---|---|
