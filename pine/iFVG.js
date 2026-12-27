@@ -99,44 +99,32 @@ type GlobalVar
 var G = GlobalVar.new(0,0,"")
 
 
-// highFractal
-bool highflagDownFrontier = true
-bool highflagUpFrontier0 = true
-bool highflagUpFrontier1 = true
-bool highflagUpFrontier2 = true
-bool highflagUpFrontier3 = true
-bool highflagUpFrontier4 = true
+// ------------ 3K 分形判定（含 plateau 容差），high / low 共用同一套算法
+// 原脚本把 high 版（比较用 < / <=）和 low 版（比较用 > / >=）分别展开了两段，结构完全对称；
+// 这里对 low 传入 -low：两条序列的大小关系相反、相等关系不变，因此与 high 用同一套比较即可，
+// f_is_3k_fp(high) = 上分型，f_is_3k_fp(-low) = 下分型，与原两段逐项等价。
+// 规则（候选 = 偏移 fp 的那根 K，s 为待判定序列）：
+//   downFrontier：左侧 fp 根全部严格低于候选（s[fp-i] < s[fp]）
+//   upFrontier0 ：右侧 fp 根全部严格低于候选（s[fp+i] < s[fp]）
+//   upFrontier1..4：候选右侧紧邻的 1..4 根允许与候选等高（plateau 容差），其后的右侧 fp 根严格低于候选
+f_is_3k_fp(s) =>
+    bool downFrontier = true
+    bool upFrontier0 = true
+    bool upFrontier1 = true
+    bool upFrontier2 = true
+    bool upFrontier3 = true
+    bool upFrontier4 = true
+    for i = 1 to fp
+        downFrontier := downFrontier and (s[fp - i] < s[fp])
+        upFrontier0 := upFrontier0 and (s[fp + i] < s[fp])
+        upFrontier1 := upFrontier1 and (s[fp + 1] <= s[fp] and s[fp + i + 1] < s[fp])
+        upFrontier2 := upFrontier2 and (s[fp + 1] <= s[fp] and s[fp + 2] <= s[fp] and s[fp + i + 2] < s[fp])
+        upFrontier3 := upFrontier3 and (s[fp + 1] <= s[fp] and s[fp + 2] <= s[fp] and s[fp + 3] <= s[fp] and s[fp + i + 3] < s[fp])
+        upFrontier4 := upFrontier4 and (s[fp + 1] <= s[fp] and s[fp + 2] <= s[fp] and s[fp + 3] <= s[fp] and s[fp + 4] <= s[fp] and s[fp + i + 4] < s[fp])
+    downFrontier and (upFrontier0 or upFrontier1 or upFrontier2 or upFrontier3 or upFrontier4)
 
-for i = 1 to fp
-    highflagDownFrontier := highflagDownFrontier and (high[fp-i] < high[fp])
-    highflagUpFrontier0 := highflagUpFrontier0 and (high[fp+i] < high[fp])
-    highflagUpFrontier1 := highflagUpFrontier1 and (high[fp+1] <= high[fp] and high[fp+i + 1] < high[fp])
-    highflagUpFrontier2 := highflagUpFrontier2 and (high[fp+1] <= high[fp] and high[fp+2] <= high[fp] and high[fp+i + 2] < high[fp])
-    highflagUpFrontier3 := highflagUpFrontier3 and (high[fp+1] <= high[fp] and high[fp+2] <= high[fp] and high[fp+3] <= high[fp] and high[fp+i + 3] < high[fp])
-    highflagUpFrontier4 := highflagUpFrontier4 and (high[fp+1] <= high[fp] and high[fp+2] <= high[fp] and high[fp+3] <= high[fp] and high[fp+4] <= high[fp] and high[fp+i + 4] < high[fp])
-flagUpFrontier = highflagUpFrontier0 or highflagUpFrontier1 or highflagUpFrontier2 or highflagUpFrontier3 or highflagUpFrontier4
-
-highFractal = (highflagDownFrontier and flagUpFrontier)
-
-
-// lowFractal
-bool lowflagDownFrontier = true
-bool lowflagUpFrontier0 = true
-bool lowflagUpFrontier1 = true
-bool lowflagUpFrontier2 = true
-bool lowflagUpFrontier3 = true
-bool lowflagUpFrontier4 = true
-
-for i = 1 to fp
-    lowflagDownFrontier := lowflagDownFrontier and (low[fp-i] > low[fp])
-    lowflagUpFrontier0 := lowflagUpFrontier0 and (low[fp+i] > low[fp])
-    lowflagUpFrontier1 := lowflagUpFrontier1 and (low[fp+1] >= low[fp] and low[fp+i + 1] > low[fp])
-    lowflagUpFrontier2 := lowflagUpFrontier2 and (low[fp+1] >= low[fp] and low[fp+2] >= low[fp] and low[fp+i + 2] > low[fp])
-    lowflagUpFrontier3 := lowflagUpFrontier3 and (low[fp+1] >= low[fp] and low[fp+2] >= low[fp] and low[fp+3] >= low[fp] and low[fp+i + 3] > low[fp])
-    lowflagUpFrontier4 := lowflagUpFrontier4 and (low[fp+1] >= low[fp] and low[fp+2] >= low[fp] and low[fp+3] >= low[fp] and low[fp+4] >= low[fp] and low[fp+i + 4] > low[fp])
-flagDownFrontier = lowflagUpFrontier0 or lowflagUpFrontier1 or lowflagUpFrontier2 or lowflagUpFrontier3 or lowflagUpFrontier4
-
-lowFractal = (lowflagDownFrontier and flagDownFrontier)
+highFractal = f_is_3k_fp(high)
+lowFractal = f_is_3k_fp(-low)
 
 type Fractal
     line line_fp
@@ -149,42 +137,46 @@ type Fractal
 
 var Fractal[] fp_list = array.new<Fractal>()
 
-Fractal cur_fp = na
+// 为窗口内的 15s 分型创建 line + label 对象并登记到 fp_list（上/下分型共用）
+f_new_fp(list, is_low, center_bar, fp_price) =>
+    ln = line.new(x1 = center_bar, y1 = fp_price, x2 = bar_index, y2 = fp_price, color = fp_line_color, width = 1)
+    lb = label.new(
+        x = bar_index, y = fp_price,
+        xloc = xloc.bar_index, yloc = yloc.price,
+        text = str.tostring(fp_price),
+        style = label.style_label_left,
+        textcolor = color.black,
+        color = color.new(color.white, 100)
+    )
+    obj = Fractal.new(ln, lb, center_bar, fp_price, is_low)
+    array.push(list, obj)
+    obj
+
+// 删除分型的价格标签（仅当仍持有时）并置 na，避免对已删句柄重复操作
+f_drop_fp_label(item) =>
+    if not na(item.label_fp)
+        label.delete(item.label_fp)
+        item.label_fp := na
+
+// 删除分型持有的全部图形对象（line + label）并置 na
+f_drop_fp_objects(item) =>
+    if not na(item.line_fp)
+        line.delete(item.line_fp)
+        item.line_fp := na
+    f_drop_fp_label(item)
 
 if lowFractal
     bar_idx = bar_index - fp
     fp_total += 1
     // 只记录窗口（大周期分型点 A 及右侧）内的分型；窗口左侧不创建图形、不入数组
     if fp_in_window
-        price = low[fp]
-        line_fp = line.new(x1 =bar_idx, y1 = price, x2 = bar_index, y2 = price, color = fp_line_color, width = 1)
-        label_fp = label.new(
-            x = bar_index, y = price, 
-            xloc = xloc.bar_index, yloc = yloc.price, 
-            text = str.tostring(price), 
-            style = label.style_label_left, 
-            textcolor = color.black, 
-            color = color.new(color.white, 100)
-        )
-        cur_fp := Fractal.new(line_fp, label_fp, bar_idx, price, true)
-        array.push(fp_list, cur_fp)
+        f_new_fp(fp_list, true, bar_idx, low[fp])
 if highFractal
     bar_idx = bar_index - fp
     fp_total += 1
     if fp_in_window
-        price = high[fp]
-        line_fp = line.new(x1 =bar_idx, y1 = price, x2 = bar_index, y2 = price, color = fp_line_color, width = 1)
-        label_fp = label.new(
-            x = bar_index, y = price, 
-            xloc = xloc.bar_index, yloc = yloc.price, 
-            text = str.tostring(price), 
-            style = label.style_label_left, 
-            textcolor = color.black, 
-            color = color.new(color.white, 100)
-        )
-        cur_fp := Fractal.new(line_fp, label_fp, bar_idx, price, false)
-        array.push(fp_list, cur_fp)
-    
+        f_new_fp(fp_list, false, bar_idx, high[fp])
+
 // 统一维护：边界裁剪 → 延伸/清扫判定 → 自管数量上限
 // 关键：任何时候脚本持有的 line/label 数量都必须低于 TradingView 的单脚本硬限（各 500）。
 //       一旦超限，系统会自动回收最旧对象，脚本手里的旧句柄失效/被复用；
@@ -193,10 +185,7 @@ Fractal[] kept = array.new<Fractal>()
 for f in fp_list
     if not na(fp_window_start) and f.bar_idx < fp_window_start
         // 窗口左边界 A 右移后，落在 A 左侧的旧分型从图表与记录中一并移除
-        if not na(f.line_fp)
-            line.delete(f.line_fp)
-        if not na(f.label_fp)
-            label.delete(f.label_fp)
+        f_drop_fp_objects(f)
     else
         if f.is_sweep
             // 已清扫：虚线只延伸到被清扫的那根 K 线（不是最新 K）
@@ -209,8 +198,7 @@ for f in fp_list
                 f.is_sweep := true
                 f.sweep_bar_idx := bar_index
                 f.line_fp.set_style(line.style_dashed)
-                label.delete(f.label_fp)
-                f.label_fp := na          // 标签已删，置空避免再次删除（防句柄失效）
+                f_drop_fp_label(f)
         kept.push(f)
 
 // 已清扫分型：只保留"最近被清扫"的 fp_sweep_show 个（默认 10）—— 按清扫时间 sweep_bar_idx 排序，不按生成时间
@@ -245,10 +233,7 @@ if array.size(sw_now) > fp_sweep_show
         if keep_fd
             kept2.push(fd)
         else
-            if not na(fd.line_fp)
-                line.delete(fd.line_fp)
-            if not na(fd.label_fp)
-                label.delete(fd.label_fp)
+            f_drop_fp_objects(fd)
     kept := kept2
 fp_list := kept
 
