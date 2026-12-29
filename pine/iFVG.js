@@ -47,6 +47,10 @@ var int htf_up_bar = na          // 上分型点在图表上的 bar_index（分�
 var int htf_dn_bar = na          // 下分型点在图表上的 bar_index
 var float htf_up_px = na         // 上分型点价格（该 大周期K 的高点）
 var float htf_dn_px = na         // 下分型点价格（该 大周期K 的低点）
+var int htf_up_sweep_bar = na    // 上分型线被清扫（后续 K 最高价越过该线）的 K 线 bar_index；na = 未清扫
+var int htf_dn_sweep_bar = na    // 下分型线被清扫（后续 K 最低价跌破该线）的 K 线 bar_index；na = 未清扫
+var int htf_up_sweep_t = na      // 上分型线被清扫那根 K 的时间（调试表显示用）
+var int htf_dn_sweep_t = na      // 下分型线被清扫那根 K 的时间（调试表显示用）
 var int fp_total = 0             // 全历史累计识别到的 15s 分型数（仅用于调试统计，不参与显示）
 
 htf_is_up_fp = not na(htf_h2) and htf_h2 > htf_h1 and htf_h2 > htf_h3
@@ -61,6 +65,8 @@ if htf_is_up_fp and htf_t2 != htf_last_up_t and not na(htf_fp_bar)
     htf_last_up_t := htf_t2
     htf_up_bar := htf_fp_bar
     htf_up_px := htf_h2
+    htf_up_sweep_bar := na        // 新分型线：清扫状态重置
+    htf_up_sweep_t := na
     if not na(htf_up_line)
         line.delete(htf_up_line)
     htf_up_line := line.new(x1 = htf_fp_bar, y1 = htf_h2, x2 = bar_index, y2 = htf_h2, color = htf_line_color, width = htf_line_width)
@@ -69,15 +75,25 @@ if htf_is_dn_fp and htf_t2 != htf_last_dn_t and not na(htf_fp_bar)
     htf_last_dn_t := htf_t2
     htf_dn_bar := htf_fp_bar
     htf_dn_px := htf_l2
+    htf_dn_sweep_bar := na        // 新分型线：清扫状态重置
+    htf_dn_sweep_t := na
     if not na(htf_dn_line)
         line.delete(htf_dn_line)
     htf_dn_line := line.new(x1 = htf_fp_bar, y1 = htf_l2, x2 = bar_index, y2 = htf_l2, color = htf_line_color, width = htf_line_width)
 
-// 与分形检测一致：每根新 K 线把线右端延伸到当前 bar
+// 延伸规则与 15s 分型一致：未清扫时线右端每根 K 延伸到当前 bar；
+// 一旦被清扫（上分型线：后续某根 K 的最高价严格高于线；下分型线：后续某根 K 的最低价严格低于线），
+// 记录清扫那根 K，之后线右端固定在清扫 K 不再延伸。
 if not na(htf_up_line)
-    line.set_x2(htf_up_line, bar_index)
+    if na(htf_up_sweep_bar) and high > htf_up_px
+        htf_up_sweep_bar := bar_index
+        htf_up_sweep_t := time
+    line.set_x2(htf_up_line, na(htf_up_sweep_bar) ? bar_index : htf_up_sweep_bar)
 if not na(htf_dn_line)
-    line.set_x2(htf_dn_line, bar_index)
+    if na(htf_dn_sweep_bar) and low < htf_dn_px
+        htf_dn_sweep_bar := bar_index
+        htf_dn_sweep_t := time
+    line.set_x2(htf_dn_line, na(htf_dn_sweep_bar) ? bar_index : htf_dn_sweep_bar)
 
 // 15s 分形检测窗口的左边界 A：
 //   最近一个上分型点（htf_up_bar）与最近一个下分型点（htf_dn_bar）中更靠左（更早）的那个
@@ -393,8 +409,8 @@ var table dbg_tbl = table.new(position.top_right, 1, 6, bgcolor = color.new(colo
 if dbg_show and barstate.islast
     color tc = color.black
     sz = size.small
-    string up_txt = na(htf_last_up_t) or htf_last_up_t == 0 ? "-" : str.format_time(htf_last_up_t, "HH:mm:ss", "America/New_York") + " @ " + str.tostring(htf_up_px, format.mintick)
-    string dn_txt = na(htf_last_dn_t) or htf_last_dn_t == 0 ? "-" : str.format_time(htf_last_dn_t, "HH:mm:ss", "America/New_York") + " @ " + str.tostring(htf_dn_px, format.mintick)
+    string up_txt = na(htf_last_up_t) or htf_last_up_t == 0 ? "-" : str.format_time(htf_last_up_t, "HH:mm:ss", "America/New_York") + " @ " + str.tostring(htf_up_px, format.mintick) + (na(htf_up_sweep_bar) ? "  [未清扫]" : "  [已清扫 " + str.format_time(htf_up_sweep_t, "HH:mm:ss", "America/New_York") + "]")
+    string dn_txt = na(htf_last_dn_t) or htf_last_dn_t == 0 ? "-" : str.format_time(htf_last_dn_t, "HH:mm:ss", "America/New_York") + " @ " + str.tostring(htf_dn_px, format.mintick) + (na(htf_dn_sweep_bar) ? "  [未清扫]" : "  [已清扫 " + str.format_time(htf_dn_sweep_t, "HH:mm:ss", "America/New_York") + "]")
     string win_txt = "无（不过滤，全部展示）"
     if not na(fp_window_start)
         int wt = fp_window_start == htf_up_bar ? htf_last_up_t : htf_last_dn_t
