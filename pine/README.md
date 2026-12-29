@@ -7,7 +7,7 @@
 
 ---
 
-## 1. 当前版本行为（截至 commit `3b47cb6`，412 行）
+## 1. 当前版本行为（截至 commit `bfbbdab`，429 行）
 
 ### 1.1 大周期 3K 分形（文件顶部，约 L11–L75）
 - 输入（分组 `大分形周期`）：
@@ -16,7 +16,7 @@
 - 取数：`request.security(syminfo.tickerid, htf_tf, [high[1], high[2], high[3], low[1], low[2], low[3], time[2]], lookahead = barmerge.lookahead_on)`
   - 这是非重绘写法（`lookahead_on` + 历史偏移 `[1..3]`），始终只读 **已收盘** 的大周期 K 线：`htf_h1/htf_l1` = N-1、`htf_h2/htf_l2` = N-2（分形候选）、`htf_h3/htf_l3` = N-3、`htf_t2` = 候选 K 线开盘时间。
 - 3K 分形（严格不等）：上分型 `h2 > h1 and h2 > h3`；下分型 `l2 < l1 and l2 < l3`。
-- **只记住最近一个上分型点 + 最近一个下分型点**：各画 1 条水平线（`htf_up_line` / `htf_dn_line`），左端在分形所在大周期 K 线的开盘位置，右端每根新 K 用 `set_x2(bar_index)` 延伸；新分型出现时删旧画新。
+- **只记住最近一个上分型点 + 最近一个下分型点**：各画 1 条水平线（`htf_up_line` / `htf_dn_line`），左端在分形所在大周期 K 线的开盘位置，右端延伸规则：**未清扫**时每根新 K 用 `set_x2(bar_index)` 延伸；**被清扫**后线右端固定在清扫那根 K（`htf_up_sweep_bar`/`htf_dn_sweep_bar`）不再延伸；新分型出现时删旧画新并重置清扫状态。清扫判定：上分型线 → 后续某根 15s K 的 `high > htf_up_px`；下分型线 → 后续某根 15s K 的 `low < htf_dn_px`（均严格不等）。调试表第 1/2 行末尾显示 `[未清扫]` / `[已清扫 HH:mm:ss]`。
 - 变量：`htf_up_bar` / `htf_dn_bar` = 该 15m K 在图表上的 `bar_index`（缓冲区 `htf_start_times` / `htf_start_bars` 记录最近 5 个周期起点的 `time(htf_tf)` → `bar_index` 映射，用于定位；`array.indexof(htf_start_times, htf_t2)` 查找）。
 
 ### 1.2 图表周期 3K 分形（15s 分形）与"窗口"
@@ -58,7 +58,7 @@
 | 14 | 健壮性与清理（用户批准，**不含 9:30 改水平线**——用户明确"不是水平线，别动"） | ① 9:30 判定用同周期 `request.security` 冗余；② `htf_tf` 若 ≤ 图表周期无提示静默失效；③ `diff==0` 时 FVG 框显示 NaN；④ 冗余条件/死代码/未用字段；⑤ 命名与 `var` in if | `3b47cb6`：`is930` 改 `hour/minute/second(time,"America/New_York")` 直接判断；新增 `if timeframe.in_seconds(htf_tf) <= timeframe.in_seconds(): runtime.error(...)`；`count = diff>0 ? ... : na`、`text = na(count) ? "-" : ...`；删 `GlobalVar/G/f_update_extreme/diffUpRT..countDownRT`、RT 注释块、9:30 注释 plotshape、`last930Index/last930Up`、`Fractal.is_low`、未用 `idx`；`is_bull_fvg=low>high[2]`、`is_bear_fvg=high<low[2]`、`FVG.new(..., is_bull_fvg, ...)`、去 if 内 `var`；`to_samll→is_small`、`b→boxObj`、`bgc→boxColor`、字段 `is_too_small→is_small`。文件 499→412 行 |
 
 > 历史提交（仓库 `CodesForTrading`）：
-> `0eab73d` 新增 iFVG.pine → `c71eecf` 15m 3K 分形红线（非重绘）→ `88479cc` 改名 iFVG.js → `2a8e878` 15s 分形限定窗口 A、删 20/10 上限 → `ffa051f` 调试表 → `ba67b37` 统一 `fp_list` → `6cd0708` 清扫上限 10 → `b4380d1` 按清扫时间 → `64a6f03` 虚线止于清扫 K → `a8d03f2` `indicator` 加 500 上限 → `5c12989` 去 `fp_keep_max`/改名/线样式输入 → `7c96a26` README → `3d358eb` 用户修正 9:30 双线 → `bb2ec62` FVG SL 增量维护（性能）→ `4b94582` 去重重构（3K 判定/建对象/删对象 helper）→ `f91a8fc` 去重第二批（wick/FVG 反转/9:30/G）→ `3b47cb6` 健壮性与清理（校验/去死代码/命名）。
+> `0eab73d` 新增 iFVG.pine → `c71eecf` 15m 3K 分形红线（非重绘）→ `88479cc` 改名 iFVG.js → `2a8e878` 15s 分形限定窗口 A、删 20/10 上限 → `ffa051f` 调试表 → `ba67b37` 统一 `fp_list` → `6cd0708` 清扫上限 10 → `b4380d1` 按清扫时间 → `64a6f03` 虚线止于清扫 K → `a8d03f2` `indicator` 加 500 上限 → `5c12989` 去 `fp_keep_max`/改名/线样式输入 → `7c96a26` README → `3d358eb` 用户修正 9:30 双线 → `bb2ec62` FVG SL 增量维护（性能）→ `4b94582` 去重重构（3K 判定/建对象/删对象 helper）→ `f91a8fc` 去重第二批（wick/FVG 反转/9:30/G）→ `3b47cb6` 健壮性与清理（校验/去死代码/命名）→ `bfbbdab` 大周期分型线被清扫后止于清扫 K。
 
 ---
 
@@ -91,7 +91,7 @@
 6. 改完必须提示用户：**粘贴 → 保存 → 看 Console 无报错 → 点"更新到图表"**；TV 上若有旧实例/多实例，图表行为可能像是"没生效"。
 7. 向用户交付只给两件事：仓库文件路径（`CodesForTrading/pine/iFVG.js`）+ 行数/关键版本特征；不要替用户操作 TradingView。
 
-## 5. 当前输入项清单（`3b47cb6`）
+## 5. 当前输入项清单（`bfbbdab`）
 
 | 分组 | 输入 | 默认 | 说明 |
 |---|---|---|---|
