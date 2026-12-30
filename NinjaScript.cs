@@ -17,7 +17,7 @@ using NinjaTrader.Gui.Tools;
 using NinjaTrader.NinjaScript;
 #endregion
 
-// Position Manager AddOn  ---  v13.11
+// Position Manager AddOn  ---  v13.12
 //
 // 设计原则（与 PositionSyncAndBE 一致，并把"保护"做到底）：
 //   A. 只有"从确认空仓 -> 新开仓"才计算一次初始 SL/TP。同一个持仓周期内，
@@ -146,6 +146,17 @@ using NinjaTrader.NinjaScript;
 //      成交即吃干净整个仓位）时才撤销 TP1。
 //   5. 其它逻辑不变：SL 数量同步、价格守护、TP1 自动保本、Move to BE、Flat All、TP1 只向下收敛。
 //
+// v13.12 相对 v13.11 的改动（修 TP1 成交瞬间主 TP 被错误从 3 改回 6）：
+//   1. 缺陷（2026-12-31 00:13 实测）：TP1 的 Filled 事件先到（同一毫秒），此时 ReadPosition
+//      仍返回成交前的仓位 6，而 TP1 剩余已归零 → 公式「主 TP = 持仓 − TP1 剩余」算出 6，
+//      把刚分出 3 手的主 TP 又改回 6（日志：TP Qty 3->6 与 TP1 Filled 同毫秒）。
+//      随后正确快照 (Long 3) 到来时 TP 已 ChangePending → Working(Qty 6)，且 1.5 秒重试间隔
+//      内没有证据再改回；若价格先触 TP，会按 6 手卖出 3 手持仓 → 反手做空 3 手。
+//   2. 修复：新增 ExitFillQuantitySyncQuietMs = 1000。退出腿（SL/TP/TP1）进入 Filled 后的
+//      窗口内，SynchronizeOwnedBracketQuantity 只禁止把主 TP 的手数「调大」（调小照常，
+//      止损同步不受影响）。等持仓快照落地后公式回到 3 = 3，不产生任何改单。
+//   3. 其余逻辑不变：建仓拆分、TP1 被拒/被撤后主 TP 自动补回全量、TP 成交不撤 TP1 等。
+//
 // v13 相对上一版的改动：
 //   1. 删除面板上的 AUTO ORDER SAFETY（开关 + Resume 按钮）。手数同步恒定开启。
 //   2. 新增 bracketIssuedForCurrentPosition 闸门：一个持仓周期只允许创建一次初始
@@ -157,7 +168,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 {
     public class PositionManagerAddOn : AddOnBase
     {
-        public const string BuildTag = "v13.11";
+        public const string BuildTag = "v13.12";
 
         public static PositionManagerService Manager { get; private set; }
 
@@ -1774,6 +1785,11 @@ namespace NinjaTrader.NinjaScript.AddOns
         // 退出腿刚成交后的静默窗口：期间不把"腿已进入终态"误报成"腿缺失"。
         private const int ExitFillQuietMs = 2000;
 
+        // v13.12：退出腿刚成交后的防误调窗口。此窗口内只禁止「调大主 TP 手数」——
+        // 成交事件可能早于 Account.Positions 更新（实测同毫秒），否则会把已分给 TP1 的手数
+        // 又加回主 TP（TP1 Filled 时快照仍为 6、TP1 剩余 0 → 公式算出 6）。
+        private const int ExitFillQuantitySyncQuietMs = 1000;
+
         // v13.9：行情驱动的 PnL 刷新节流（≤ 5 次/秒，仅当有持仓且面板已订阅时才刷新）。
         private const int PnlRefreshIntervalMs = 200;
         private DateTime lastPnlRefreshUtc = DateTime.MinValue;
@@ -3145,6 +3161,11 @@ namespace NinjaTrader.NinjaScript.AddOns
             // 若仍按「TP = 持仓」同步，建仓后第一拍就会把主 TP 从 3 改回 6，等于撤销拆分。
             int tp1Remaining = GetActiveTp1RemainingQuantity();
 
+            // v13.12：退出腿刚成交的窗口内，持仓快照可能还没扣掉这次成交量，
+            // 此时不能用「持仓 − TP1 剩余」去调大主 TP（见下方 target 分支）。
+            bool exitFillSettling = lastExitFillUtc != DateTime.MinValue &&
+                (DateTime.Now - lastExitFillUtc).TotalMilliseconds < ExitFillQuantitySyncQuietMs;
+
             foreach (Order order in GetAccountOrdersSnapshot())
             {
                 if (!IsOurOrder(order) || !IsCorrectExitOrderForSide(order, side))
@@ -3162,6 +3183,13 @@ namespace NinjaTrader.NinjaScript.AddOns
                     desiredRemaining = positionQuantity - tp1Remaining;
                     if (desiredRemaining <= 0)
                         desiredRemaining = 1;   // 极端：持仓已小于 TP1 剩余手数，主 TP 至少留 1 手
+
+                    // v13.12：退出腿刚成交时，Filled 事件可能先于 Account.Positions 更新（同毫秒）。
+                    // 若此刻快照仍是成交前的 6 手、TP1 剩余已归零，公式会算出 6 把主 TP 从 3 改回 6。
+                    // 所以静默窗内只禁止「调大主 TP」，调小照常；等快照落地后自然相等、不改单。
+                    int currentRemaining = order.Quantity - order.Filled;
+                    if (exitFillSettling && desiredRemaining > currentRemaining)
+                        continue;
                 }
 
                 int desiredTotalQuantity = order.Filled + desiredRemaining;
