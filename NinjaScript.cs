@@ -17,7 +17,7 @@ using NinjaTrader.Gui.Tools;
 using NinjaTrader.NinjaScript;
 #endregion
 
-// Position Manager AddOn  ---  v13.10
+// Position Manager AddOn  ---  v13.11
 //
 // 设计原则（与 PositionSyncAndBE 一致，并把"保护"做到底）：
 //   A. 只有"从确认空仓 -> 新开仓"才计算一次初始 SL/TP。同一个持仓周期内，
@@ -131,6 +131,21 @@ using NinjaTrader.NinjaScript;
 //      不重复创建控件；BracketLegSnapshot 新增 Name / QtyText / PriceText 三个分列字段。
 //   5. 不触碰订单逻辑与快照数值口径。
 //
+// v13.11 相对 v13.10 的改动（TP1 手数从主止盈中分出，消除券商敞口超限）：
+//   1. 背景：FundedNext Futures Flex $150K 的合约上限是 8 mini；Tradovate 按「敞口」计：
+//      |持仓 + 所有活动挂单的签名手数|，OCO 的 SL、TP 各算一张。6 手多单 + SL 6 + TP 6 +
+//      独立 TP1 3 算出来是 9 > 8 → TP1 被拒（Rule #5257），手动补 TP1 同样被拒。
+//   2. 建仓时若确实会提交 TP1（有价格、通过护栏、CreateOrder 成功），主 TP 数量改为
+//      plannedQuantity − tp1Quantity（6 手 → TP1 3 手 + 主 TP 3 手）。拆分后敞口 = |6−6−3−3| = 6。
+//      未提交 TP1、或下单 1 手（主 TP 会被减到 0）时维持原样：主 TP = 全部数量。
+//   3. SynchronizeOwnedBracketQuantity：主 TP 的期望剩余数量 = 持仓 − 活动 TP1 的剩余手数，
+//      止损仍 = 持仓。TP1 被拒 / 被撤 / 全部成交后该值为 0，主 TP 自动补回全部持仓。
+//      不能再用「TP = 持仓」：那会在建仓后第一拍就把主 TP 从 3 改回 6，等于撤销拆分。
+//   4. CancelTp1AfterPositionClosed：拆分后主 TP 全部成交剩下的仓位正好等于 TP1 手数、
+//      由 TP1 接手平掉，所以「TP 成交」不再撤销 TP1；改为只在止损腿 Filled（它恒等于持仓，
+//      成交即吃干净整个仓位）时才撤销 TP1。
+//   5. 其它逻辑不变：SL 数量同步、价格守护、TP1 自动保本、Move to BE、Flat All、TP1 只向下收敛。
+//
 // v13 相对上一版的改动：
 //   1. 删除面板上的 AUTO ORDER SAFETY（开关 + Resume 按钮）。手数同步恒定开启。
 //   2. 新增 bracketIssuedForCurrentPosition 闸门：一个持仓周期只允许创建一次初始
@@ -142,7 +157,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 {
     public class PositionManagerAddOn : AddOnBase
     {
-        public const string BuildTag = "v13.10";
+        public const string BuildTag = "v13.11";
 
         public static PositionManagerService Manager { get; private set; }
 
@@ -2885,7 +2900,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (order.Name == tp1OrderName && order.OrderState == OrderState.Filled)
                 ArmAutoBreakevenAfterTp1();
 
-            // SL/TP 成交并清空仓位 → 立即撤掉独立挂着的 TP1（它不在 OCO 组里，不会被连带撤销）。
+            // v13.11：主 TP 分成 TP + TP1 两份后，TP 成交不会再清空仓位（剩下的归 TP1）。
+            // 只有止损腿 Filled 才意味着仓位被吃干净 → 由方法内部判断后立即撤掉独立挂着的 TP1。
             if ((order.Name == stopOrderName || order.Name == targetOrderName) && order.OrderState == OrderState.Filled)
                 CancelTp1AfterPositionClosed(order);
 
@@ -3087,6 +3103,32 @@ namespace NinjaTrader.NinjaScript.AddOns
         // ------------------------------------------------------------------
         // 数量同步：只改数量 + 显式保留当前已确认价格
         // ------------------------------------------------------------------
+        // v13.11：当前仍在活动/过渡中的 TP1 还剩多少手（Quantity − Filled）；没有 TP1 时返回 0。
+        // 主 TP 的期望剩余数量 = 持仓 − 这个值。TP1 被拒 / 被撤 / 全部成交后它归零，
+        // 主 TP 会自动补回全部持仓（例如 TP1 被拒时 3 → 6）。
+        private int GetActiveTp1RemainingQuantity()
+        {
+            Order tp1 = null;
+            foreach (Order order in GetAccountOrdersSnapshot())
+            {
+                if (order.Name != tp1OrderName || !IsActiveOrPendingState(order.OrderState))
+                    continue;
+                tp1 = order;
+                break;
+            }
+
+            // 兜底：刚 CreateOrder、账户快照还没列出来时，用本实例记住的 TP1 引用。
+            if (tp1 == null && activeTp1Order != null && activeTp1Order.Name == tp1OrderName &&
+                IsActiveOrPendingState(activeTp1Order.OrderState))
+                tp1 = activeTp1Order;
+
+            if (tp1 == null)
+                return 0;
+
+            int remaining = tp1.Quantity - tp1.Filled;
+            return remaining > 0 ? remaining : 0;
+        }
+
         private void SynchronizeOwnedBracketQuantity(MarketPosition side, int positionQuantity)
         {
             if (!isManagingPosition || account == null || instrument == null || positionQuantity <= 0)
@@ -3098,6 +3140,11 @@ namespace NinjaTrader.NinjaScript.AddOns
                 (DateTime.Now - pendingEntryOrderUtc).TotalSeconds < 3)
                 return;
 
+            // v13.11：TP1 成立时它的手数已从主 TP 里分出去（建仓 6 手 → TP 3 + TP1 3）。
+            // 主 TP 只承担「TP1 没吃掉的那部分」：期望剩余 = 持仓 − 活动 TP1 的剩余手数。
+            // 若仍按「TP = 持仓」同步，建仓后第一拍就会把主 TP 从 3 改回 6，等于撤销拆分。
+            int tp1Remaining = GetActiveTp1RemainingQuantity();
+
             foreach (Order order in GetAccountOrdersSnapshot())
             {
                 if (!IsOurOrder(order) || !IsCorrectExitOrderForSide(order, side))
@@ -3108,7 +3155,16 @@ namespace NinjaTrader.NinjaScript.AddOns
                 if (!IsChangeableState(order.OrderState))
                     continue;
 
-                int desiredTotalQuantity = order.Filled + positionQuantity;
+                int desiredRemaining = positionQuantity;
+                if (order.Name == targetOrderName)
+                {
+                    // TP1 被拒 / 被撤 / 全部成交后 tp1Remaining 归零，主 TP 自动补回全部持仓。
+                    desiredRemaining = positionQuantity - tp1Remaining;
+                    if (desiredRemaining <= 0)
+                        desiredRemaining = 1;   // 极端：持仓已小于 TP1 剩余手数，主 TP 至少留 1 手
+                }
+
+                int desiredTotalQuantity = order.Filled + desiredRemaining;
                 if (desiredTotalQuantity <= 0 || desiredTotalQuantity > 1000)
                     continue;
 
@@ -3245,14 +3301,16 @@ namespace NinjaTrader.NinjaScript.AddOns
             Log("[TP1 自动保本] 未执行：" + message);
         }
 
-        // TP1 是独立订单，不会被 OCO 连带撤销。SL/TP 成交清空仓位时必须立刻撤掉它，
-        // 否则它会在账户已空的情况下继续挂着，一旦被触发就是反向开仓（TP1 挂在止盈外侧时尤甚）。
+        // TP1 是独立订单，不会被 OCO 连带撤销。
+        // v13.11：主 TP 的手数已改为「持仓 − TP1 数量」，所以主 TP 全部成交后剩下的仓位正好等于
+        // TP1 的手数、由 TP1 接手平掉 —— 因此「TP 成交」不再撤 TP1（否则剩下那一半就没有止盈了）。
+        // 止损数量恒等于持仓，只有止损腿 Filled 才会吃干净整个仓位，此时才要立刻撤掉 TP1，
+        // 否则它会在账户已空的情况下继续挂着，一旦被触发就是反向开仓。
         private void CancelTp1AfterPositionClosed(Order filledLeg)
         {
             if (filledLeg == null || filledLeg.Filled <= 0)
                 return;
-            // 只处理"这一腿已把仓位吃干净"的情况；部分成交时仓位还在，TP1 继续有效。
-            if (filledLeg.Filled < latestQuantity)
+            if (filledLeg.Name != stopOrderName || filledLeg.OrderState != OrderState.Filled)
                 return;
 
             Order tp1 = null;
@@ -3269,7 +3327,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             try
             {
                 account.Cancel(new Order[] { tp1 });
-                Log("[TP1 撤单] SL/TP 成交已清空仓位，立即撤销 TP1（独立订单，OCO 不会连带撤它）。");
+                Log("[TP1 撤单] 止损腿成交已清空仓位，立即撤销 TP1（独立订单，OCO 不会连带撤它）。");
             }
             catch (Exception ex)
             {
@@ -3483,6 +3541,11 @@ namespace NinjaTrader.NinjaScript.AddOns
 
             bool needStop = liveStop == null && !stopInTransition && !stopLegRepairBlocked && !otherStopExists;
             bool needTarget = liveTarget == null && !targetInTransition && !targetLegRepairBlocked && !otherTargetExists;
+
+            // v13.11：主 TP 数量拆分后，主 TP 全部成交（不再活动）属于正常状态 —— 剩余仓位由 TP1 接手。
+            // TP1 仍在活动且其剩余手数覆盖当前持仓时，不算「止盈腿缺失」。
+            if (needTarget && GetActiveTp1RemainingQuantity() >= positionQuantity)
+                needTarget = false;
 
             // 自动补腿已禁用（v13.7）：建仓时创建的两条腿是唯一来源，此后缺腿只提示，不创建、不提交任何订单。
             // 这一条同时保证"平仓腿成交瞬间"不会再有我们的新单与 NT8 的 OCO 联动撤单并发。
@@ -4327,17 +4390,15 @@ namespace NinjaTrader.NinjaScript.AddOns
                 OrderAction exitAction = side == MarketPosition.Long ? OrderAction.Sell : OrderAction.BuyToCover;
                 string oco = "PMOCO_" + instanceToken + "_" + Guid.NewGuid().ToString("N");
 
-                Order stop = account.CreateOrder(instrument, exitAction, OrderType.StopMarket, OrderEntry.Automated,
-                    TimeInForce.Day, plannedQuantity, 0, stopPrice, oco, stopOrderName, Core.Globals.MaxDate, null);
-                Order target = account.CreateOrder(instrument, exitAction, OrderType.Limit, OrderEntry.Automated,
-                    TimeInForce.Day, plannedQuantity, targetPrice, 0, oco, targetOrderName, Core.Globals.MaxDate, null);
-
-                if (stop == null || target == null)
-                    throw new InvalidOperationException("CreateOrder 未能创建完整的止损/止盈订单对。");
-
                 // ===== TP1（第一止盈）=====
                 // 独立订单，OCO 留空：与常规 SL/TP 不同组。TP1 成交不会连带撤销 SL/TP，
-                // SL/TP 成交也不会连带撤销 TP1；两者的建单、数量同步、补腿逻辑完全不受影响。
+                // SL/TP 成交也不会连带撤销 TP1。
+                // v13.11：先评估并创建 TP1，再把它的手数从主 TP 里分出去（见下方 targetQuantity）。
+                // 否则「持仓 + SL + 主 TP + 独立 TP1」的券商敞口是 q + ceil(q/2)（6 手 = 9），
+                // 超过 FundedNext Flex 150K 的 8 手上限会被拒（Tradovate 按 exposure 计，Rule #5257）。
+                int splitTargetQuantity = plannedQuantity - tp1Quantity;
+                bool canSplitTarget = splitTargetQuantity > 0;   // 1 手时 1−1=0 → 不拆
+
                 Order tp1 = null;
                 if (tp1Price > 0 && tp1Quantity > 0)
                 {
@@ -4368,10 +4429,23 @@ namespace NinjaTrader.NinjaScript.AddOns
                         if (tp1 == null)
                             Log("[TP1 未提交] CreateOrder 返回 null，本次只创建常规 SL/TP。");
                         else if (!tp1CloserThanTarget)
-                            Log(string.Format("[TP1 提示] TP1={0} 位于自动止盈 {1} 之外（允许）。若 SL/TP 先成交清空仓位，"
-                                + "本程序会立即撤销 TP1，避免它变成反向开仓单。", tp1Price, targetPrice));
+                            Log(string.Format("[TP1 提示] TP1={0} 位于自动止盈 {1} 之外（允许）：主 TP 先成交 {2} 手，剩余 {3} 手由 TP1 平掉；"
+                                + "若仓位先被止损平掉，会立即撤销 TP1。", tp1Price, targetPrice,
+                                canSplitTarget ? splitTargetQuantity : plannedQuantity, tp1Quantity));
                     }
                 }
+
+                // 主 TP 数量：只在 TP1 真的创建成功、且拆分后仍 ≥ 1 手时才分出去；否则维持全部数量。
+                // 拆分后稳态敞口 = |q − q − (q−t) − t| = q，即回到「持仓手数」本身，不再叠加放大。
+                int targetQuantity = (tp1 != null && canSplitTarget) ? splitTargetQuantity : plannedQuantity;
+
+                Order stop = account.CreateOrder(instrument, exitAction, OrderType.StopMarket, OrderEntry.Automated,
+                    TimeInForce.Day, plannedQuantity, 0, stopPrice, oco, stopOrderName, Core.Globals.MaxDate, null);
+                Order target = account.CreateOrder(instrument, exitAction, OrderType.Limit, OrderEntry.Automated,
+                    TimeInForce.Day, targetQuantity, targetPrice, 0, oco, targetOrderName, Core.Globals.MaxDate, null);
+
+                if (stop == null || target == null)
+                    throw new InvalidOperationException("CreateOrder 未能创建完整的止损/止盈订单对。");
 
                 ownedOcoIds.Add(oco);
                 activeOcoId = oco;
@@ -4401,12 +4475,12 @@ namespace NinjaTrader.NinjaScript.AddOns
                 account.Submit(bracketBatch.ToArray());
 
                 if (tp1 != null)
-                    Log(string.Format("[TP1 已提交] 价格={0} | 数量={1}（= {2} / 2 向上取整）| 独立订单，不并入 SL/TP 的 OCO 组。",
-                        tp1Price, tp1Quantity, plannedQuantity));
+                    Log(string.Format("[TP1 已提交] 价格={0} | 数量={1}（= {2} / 2 向上取整）| 主 TP 数量 {2} -> {3}（已从主止盈分出 {1} 手，敞口不再叠加）| 独立订单，不并入 SL/TP 的 OCO 组。",
+                        tp1Price, tp1Quantity, plannedQuantity, targetQuantity));
 
-                Log(string.Format("[初始 Bracket 已提交/新周期] OCO={0} | {1} x {2} | SL={3} ({4} ticks / {5:F2}) | TP={6} ({7} ticks / {8:F2})。此后本周期不再按均价重算保护价。",
+                Log(string.Format("[初始 Bracket 已提交/新周期] OCO={0} | {1} x {2} | SL={3} ({4} ticks / {5:F2}) | TP={6} ({7} ticks / {8:F2}，数量={9})。此后本周期不再按均价重算保护价。",
                     oco, side, plannedQuantity, stopPrice, stopTicks, stopLossRiskAmount,
-                    targetPrice, targetTicks, takeProfitTargetAmount));
+                    targetPrice, targetTicks, takeProfitTargetAmount, targetQuantity));
             }
             catch (Exception ex)
             {
