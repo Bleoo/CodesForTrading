@@ -17,7 +17,7 @@ using NinjaTrader.Gui.Tools;
 using NinjaTrader.NinjaScript;
 #endregion
 
-// Position Manager AddOn  ---  v13.13
+// Position Manager AddOn  ---  v13.14
 //
 // 设计原则（与 PositionSyncAndBE 一致，并把"保护"做到底）：
 //   A. 只有"从确认空仓 -> 新开仓"才计算一次初始 SL/TP。同一个持仓周期内，
@@ -31,158 +31,12 @@ using NinjaTrader.NinjaScript;
 //   E. 任何入口异常都被吞掉并写入日志，不会逃逸到 NinjaTrader 顶层触发错误弹窗。
 //   F. 本实例只认自己的订单名（含实例 token），不修改、不撤销手动单与其他策略单。
 //
-// v13.2 相对 v13.1 的改动（TP1 成交后自动保本）：
-//   1. TP1 单进入 Filled 后，自动把本实例止损推到保本（均价 ± BE Offset ticks）。
-//   2. 不是立即执行：延迟 AutoBreakevenDelayMs（600ms）由看门狗触发，等 Account.Positions
-//      跟上真实数量，避免在"仓位已平但快照仍是旧数量"的窗口里改止损。
-//   3. 直接复用 MoveStopToBreakeven()，因此继承它的三道护栏：方向必须与受管方向一致、
-//      必须有有效 Bid/Ask、目标价不得越过市价（否则会一挂就成交）。
-//   4. TP1 一次吃掉整仓（数量=1 时）不会推保本：仓位已空，MoveStopToBreakeven 会拒绝执行。
-//   5. 每个持仓周期只自动保本一次（autoBeDoneForCycle），周期重置时复位。
-//
-// v13.1 相对 v13 的改动（TP1 第一止盈 + 版本号机制）：
-//   1. 版本号改为「主.次」格式：BuildTag = "v13.1"。此后每次修改递增次版本，
-//      面板标题、启动日志、设置文件头三处同步变化，编译后即可确认加载的是最新构建。
-//   2. Order Ticket 新增 TP1 Price 输入框（位于 Quantity 下方）：只填价格，
-//      数量自动取 ceil(开仓数量 / 2) 并实时显示，无需输入。
-//   3. TP1 用独立订单提交（OCO 留空），与常规 SL/TP 不同组：TP1 成交不会连带
-//      撤销 SL/TP；常规 SL/TP 的建单、数量同步、补腿逻辑完全不受影响。
-//   4. TP1 只在建仓时提交一次（建初始 bracket 时），不补单、不改价；未填价格或填 0
-//      则不下单。下单成功后 UI 自动清空 TP1 输入框。
-//   5. 安全约束：TP1 不得落在可立即成交的一侧；持仓减少时 TP1 数量只向下收敛，
-//      避免成交后把手数打到反向。TP1 允许挂在自动止盈外侧（v13.3 起），
-//      由"SL/TP 成交即撤 TP1"兜底，不让它变成反向开仓单。
-//
-// v13.3 相对 v13.2 的改动：
-//   1. 允许 TP1 价格位于自动止盈之外，不再拒发（原规则：TP1 必须比自动止盈更靠近开仓价）。
-//      代价是 SL/TP 先成交后 TP1 可能残留，故新增 CancelTp1AfterPositionClosed()：
-//      SL/TP 成交且已吃干净仓位时，立即撤销 TP1（独立订单，OCO 不会连带撤）。
-//   2. Move to BE 去掉"已更有利则跳过"的限制：面板按钮按字面意思执行，
-//      即使当前止损比保本更有利，也会把它挪到保本，并在日志中提示"保护幅度变大"。
-//   3. TP1 成交后的自动保本仍只在能收紧时动手（allowLoosen = false），
-//      不会把用户已经拖到的更有利止损拉回保本。
-//
-// v13.4 相对 v13.3 的改动（按「下单数量」建仓）：
-//   1. 建 bracket 的数量改用 ticket 的下单量，而不是建仓瞬间的已成交量。
-//      原缺陷：3 手市价单先成交 2 手，程序按 2 手算 → 止损距离被稀释（$50 摊到 2 手 → 50 ticks
-//      而非 33 ticks，补到 3 手后实际风险 $75）、TP1 只有 1 手而非 2 手。
-//   2. 建仓单成交期间（最多 3 秒）暂停手数同步与 TP1 收敛，避免出现"先减后加"的改单抖动，
-//      以及中间一瞬间保护量偏小。
-//   3. 若最终成交少于下单量，保护腿数量由手数同步自动向下收敛（既有行为）。
-//
-// v13.5 相对 v13.4 的改动（入场单可观测性）：
-//   1. ProcessOrderUpdate 不再静默丢弃入场单（PM{token}ENTRY###）：新增 HandleEntryOrderUpdate()，
-//      只打「Filled / Rejected / Cancelled」，不打 Initialized/Submitted/Working，避免刷屏。
-//   2. 入场单被拒或被撤且 Filled == 0 时，清掉 pendingEntryQuantity / pendingEntryOrder 并显式告警。
-//      修掉的缺陷：建仓失败后残留的下单量会污染下一次建仓（1 手持仓被挂上 3 手的保护单）。
-//   3. 不新增任何 CreateOrder / Submit / Cancel / Change 调用；SL、TP、TP1 的时序、数量、价格完全不变。
-//
-// v13.6 相对 v13.5 的改动（面板窗口位置记忆 + 启动恢复）：
-//   1. 根因：NT8 的 workspace 只序列化它自己用窗口工厂创建的窗口（workspaces\My.xml 的
-//      <NTWindows> 里只有 Chart 这类条目），AddOn 用代码 new 出来的 NTWindow 不在其中，
-//      保存 workspace 不会记录它，重启也没有重建指令 —— 表现为"放好位置、保存、重启就没了"。
-//   2. 窗口位置改由本 AddOn 自己持久化：Left/Top/Width/Height（用 RestoreBounds，最大化时
-//      也能取到正常态边界）+ 最大化标志 + 上次是否开着，写进同一个 settings 文件。
-//   3. 恢复时把标题栏夹回虚拟桌面范围：副屏被拔掉后旧坐标不会把窗口丢到屏幕外。
-//   4. 启动后若上次退出时面板是开着的，则在 ControlCenter 创建后自动重建窗口（只判断一次）。
-//   5. "已关闭"状态延迟 1.5 秒提交：NT8 退出时会关闭所有窗口，进程结束后该延迟任务不执行，
-//      因此不会被误写成"上次没开着"。位置本身在拖动/缩放停止 500 ms 后即落盘，不依赖退出时机。
-//   6. 不触碰订单逻辑：SL/TP/TP1 的建单、数量同步、补腿、价格守护完全不变。
-//
-// v13.7 相对 v13.6 的改动（全局关闭自动补腿）：
-//   1. 新增常量 AutoRepairMissingLegsEnabled = false。保护腿（SL/TP）只在建仓时由
-//      CreateInitialBracketOrders 创建一次；此后任何时点某条腿缺失都不再自动重建。
-//   2. EnsureManagedBracketCoverage 仍做价格/状态登记（保留既有副作用），但 needStop /
-//      needTarget 被强制为 false，不再 CreateOrder / Submit。日志只提示一次「[保护腿缺失]」。
-//   3. 腿的缺失提示有静默窗口（ExitFillQuietMs = 2000ms）：退出腿 Filled 后立即进入终态，
-//      期间不把"腿已终态"误报为"腿缺失"，平仓瞬间也绝不发起任何新单。
-//   4. 消除 12-14 / 12-16 两次卡死的触发条件：平仓成交瞬间不再出现复用同一 OCO ID 的补腿单
-//      与 NT8 的 OCO 联动撤单并发。
-//   5. 其余逻辑不变：建仓创建两条腿（+TP1）、数量同步、Move to BE、TP1 自动保本、Flat All。
-//
-// v13.8 相对 v13.7 的改动（Move to BE 时刷新止盈的期望价）：
-//   1. 缺陷：MoveStopToBreakeven 只设了 expectedStopPrice 就 ArmPriceGuard()，没刷新
-//      expectedTargetPrice。该值还停留在建仓时的初始止盈价；若用户手动改过止盈价，
-//      守护窗口（4 秒）内下一次 TP 订单事件（SL 改单的 ChangePending 快照等）会被
-//      RunPriceGuard 判为"不一致"，把止盈价改回开仓旧价（19:27:40 事故）。
-//   2. 修复：ArmPriceGuard 前用 FindOurLeg(targetOrderName, side) 的实盘 LimitPrice
-//      刷新 expectedTargetPrice（无活动腿时退回 managedTargetPrice），守护只保护止损改单、
-//      不再误伤手动修改的止盈价。
-//   3. 不改动其它逻辑：Move to BE 的止损目标价、数量、守卫护栏全部不变。
-//
-// v13.9 相对 v13.8 的改动（面板信息增强：预计盈亏 / PnL / 选择器并排）：
-//   1. 仓位行去掉 "Avg" 显示，改为 "方向 手数  |  PnL: 金额"：PnL 为按立刻平仓价计算的浮动盈亏
-//      （Long 用 Bid / Short 用 Ask；空仓显示 $0；有持仓但行情未就绪显示 --）。
-//   2. 订单信息每行末尾追加"该腿全部成交时的预计盈亏"：SL 通常为负（红），TP/TP1 为正（绿）；
-//      金额 = 剩余手数 × (出场价-均价)/TickSize × 易手Tick价值，方向按当前持仓方向取符号。
-//   3. 金额格式统一带 $、正数不加 + 号、最多两位小数并去尾零（$100 / -$37.5 / $0）。
-//   4. 颜色：亏损=红、盈利=绿（用户明确指定，与红涨绿跌相反）；Tone 由符号决定。
-//   5. 数值随仓位/订单价格变化即时刷新（现有快照链路）；PnL 额外随 Bid/Ask 刷新，
-//      OnMarketDataUpdate 触发节流刷新（≤5 次/秒，仅持仓且面板已订阅时）。
-//   6. Account 与 Instrument 选择器改为同一排两列（长说明移入 ToolTip），节省一行高度。
-//   7. 不触碰任何订单逻辑：不新增 CreateOrder/Submit/Cancel/Change。
-//
-// v13.10 相对 v13.9 的改动（订单信息四列对齐）：
-//   1. SL / TP / TP1 不再用 "A | B | C | D" 纯文本拼接（"SL"/"TP"/"TP1" 长度不同导致列错位），
-//      改为固定 4 列 Grid：名称(状态) | Qty | 价格 | 预计盈亏。
-//   2. 列宽 GridLength.Auto 按各行最宽内容自动确定：价格列与预计盈亏列右对齐，三行对齐成表。
-//   3. 预计盈亏仍在第 4 列单独上色（亏损红 / 盈利绿 / 中性默认色）；无活动腿时仍回退到原单行提示文本。
-//   4. 行/列控件在 BuildUi 时一次性创建（最多 3 行），每次快照只改 Text/Foreground/Visibility，
-//      不重复创建控件；BracketLegSnapshot 新增 Name / QtyText / PriceText 三个分列字段。
-//   5. 不触碰订单逻辑与快照数值口径。
-//
-// v13.11 相对 v13.10 的改动（TP1 手数从主止盈中分出，消除券商敞口超限）：
-//   1. 背景：FundedNext Futures Flex $150K 的合约上限是 8 mini；Tradovate 按「敞口」计：
-//      |持仓 + 所有活动挂单的签名手数|，OCO 的 SL、TP 各算一张。6 手多单 + SL 6 + TP 6 +
-//      独立 TP1 3 算出来是 9 > 8 → TP1 被拒（Rule #5257），手动补 TP1 同样被拒。
-//   2. 建仓时若确实会提交 TP1（有价格、通过护栏、CreateOrder 成功），主 TP 数量改为
-//      plannedQuantity − tp1Quantity（6 手 → TP1 3 手 + 主 TP 3 手）。拆分后敞口 = |6−6−3−3| = 6。
-//      未提交 TP1、或下单 1 手（主 TP 会被减到 0）时维持原样：主 TP = 全部数量。
-//   3. SynchronizeOwnedBracketQuantity：主 TP 的期望剩余数量 = 持仓 − 活动 TP1 的剩余手数，
-//      止损仍 = 持仓。TP1 被拒 / 被撤 / 全部成交后该值为 0，主 TP 自动补回全部持仓。
-//      不能再用「TP = 持仓」：那会在建仓后第一拍就把主 TP 从 3 改回 6，等于撤销拆分。
-//   4. CancelTp1AfterPositionClosed：拆分后主 TP 全部成交剩下的仓位正好等于 TP1 手数、
-//      由 TP1 接手平掉，所以「TP 成交」不再撤销 TP1；改为只在止损腿 Filled（它恒等于持仓，
-//      成交即吃干净整个仓位）时才撤销 TP1。
-//   5. 其它逻辑不变：SL 数量同步、价格守护、TP1 自动保本、Move to BE、Flat All、TP1 只向下收敛。
-//
-// v13.12 相对 v13.11 的改动（修 TP1 成交瞬间主 TP 被错误从 3 改回 6）：
-//   1. 缺陷（2026-12-31 00:13 实测）：TP1 的 Filled 事件先到（同一毫秒），此时 ReadPosition
-//      仍返回成交前的仓位 6，而 TP1 剩余已归零 → 公式「主 TP = 持仓 − TP1 剩余」算出 6，
-//      把刚分出 3 手的主 TP 又改回 6（日志：TP Qty 3->6 与 TP1 Filled 同毫秒）。
-//      随后正确快照 (Long 3) 到来时 TP 已 ChangePending → Working(Qty 6)，且 1.5 秒重试间隔
-//      内没有证据再改回；若价格先触 TP，会按 6 手卖出 3 手持仓 → 反手做空 3 手。
-//   2. 修复：新增 ExitFillQuantitySyncQuietMs = 1000。退出腿（SL/TP/TP1）进入 Filled 后的
-//      窗口内，SynchronizeOwnedBracketQuantity 只禁止把主 TP 的手数「调大」（调小照常，
-//      止损同步不受影响）。等持仓快照落地后公式回到 3 = 3，不产生任何改单。
-//   3. 其余逻辑不变：建仓拆分、TP1 被拒/被撤后主 TP 自动补回全量、TP 成交不撤 TP1 等。
-//
-// v13.13 相对 v13.12 的改动（修 TP1 部分成交误加大主 TP + SL 数量停在 5 导致反手）：
-//   1. 缺陷（2026-12-31 00:44 实测，SellShort 6 手、TP1 3 手、主 TP 3 手、SL 6 手）：
-//      ① TP1 PartFilled(Filled=1) 时 lastExitFillUtc 未更新（只认 Filled）→ v13.12 静默护栏不生效；
-//         此刻 ReadPosition 还是旧仓位 6、TP1 剩余已变 2 → 主 TP 期望 = 6 − 2 = 4 → TP Qty 3->4。
-//      ② TP1 剩余成交（仓位 5→3）后，SL 需 5→3、TP 需 4→3，但两次修正请求都落在
-//         QuantitySyncRetryDelayMs（1500ms，距 33.832 那次改单仅 0.37~1.12 秒）内被跳过，
-//         之后到 42.900 都没有新事件再触发同步 → SL 停在 5 手、TP 停在 4 手。
-//      ③ SL(5 手) 触发只平掉 3 手持仓 → 反手 Long 2，程序按「方向反转」建了新的 Long 2 bracket。
-//   2. 修复 a：退出腿 PartFilled 也写入 lastExitFillUtc（缺失提示 2 秒静默窗 + 数量防误调 1 秒窗都生效）。
-//      自动保本仍只在 Filled 触发（TP1 必须完全成交才做 BE）。
-//   3. 修复 b：ShouldAttemptQuantitySync 中「往下调」（desired < 当前挂单数量）不等 1.5 秒重试间隔，
-//      立即提交 —— 调小是降低风险的收缩；调大仍受延迟与次数限制。
-//   4. 其余逻辑不变。版本号 v13.12 → v13.13；NT8.md 新增第 19 节。
-//
-// v13 相对上一版的改动：
-//   1. 删除面板上的 AUTO ORDER SAFETY（开关 + Resume 按钮）。手数同步恒定开启。
-//   2. 新增 bracketIssuedForCurrentPosition 闸门：一个持仓周期只允许创建一次初始
-//      保护单，杜绝"减仓后被当成新周期、按均价重算止损"。
-//   3. 数量改单显式携带 StopPriceChanged / LimitPriceChanged（= 当前已确认价）。
-//   4. 新增价格守护与回退纠正。
-//   5. 去掉会卡死的全局熔断状态，改为纯限流 + 每单最多 3 次尝试。
+// 逐版变更记录（v13.1 ~ v13.14）已迁至 NT8.md「20. 附录：版本变更记录」。
 namespace NinjaTrader.NinjaScript.AddOns
 {
     public class PositionManagerAddOn : AddOnBase
     {
-        public const string BuildTag = "v13.13";
+        public const string BuildTag = "v13.14";
 
         public static PositionManagerService Manager { get; private set; }
 
@@ -1804,6 +1658,11 @@ namespace NinjaTrader.NinjaScript.AddOns
         // 又加回主 TP（TP1 Filled 时快照仍为 6、TP1 剩余 0 → 公式算出 6）。
         private const int ExitFillQuantitySyncQuietMs = 1000;
 
+        // v13.14：数量同步兜底核对间隔（看门狗每 250ms tick 一次，核对本身每 1 秒最多一次）。
+        // 事件驱动的同步若被跳过（1.5 秒冷却 / 订单在改单过渡态 / 限流），此后无新事件就会一直错位；
+        // 持仓期间由看门狗定期补一次核对。
+        private const int QuantityRecheckIntervalMs = 1000;
+
         // v13.9：行情驱动的 PnL 刷新节流（≤ 5 次/秒，仅当有持仓且面板已订阅时才刷新）。
         private const int PnlRefreshIntervalMs = 200;
         private DateTime lastPnlRefreshUtc = DateTime.MinValue;
@@ -1901,6 +1760,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         private bool stopLegRepairBlocked;
         private bool targetLegRepairBlocked;
         private DateTime lastExitFillUtc = DateTime.MinValue;
+        private DateTime lastQuantityRecheckUtc = DateTime.MinValue;
         private DateTime lastBracketSubmitUtc = DateTime.MinValue;
         private bool missingStopLoggedForCycle;
         private bool missingTargetLoggedForCycle;
@@ -2990,6 +2850,9 @@ namespace NinjaTrader.NinjaScript.AddOns
                 return;   // 不是本次待建仓的那张入场单
 
             pendingEntryQuantity = 0;
+            // v13.14：同时清掉残留的 TP1 价格 —— 否则被拒/被撤后改用其他方式开仓时，
+            // 会拿这张 ticket 的旧 TP1 价格自动挂出 TP1 单。
+            pendingTp1Price = 0;
             pendingEntryOrder = null;
             pendingEntryOrderUtc = DateTime.MinValue;
 
@@ -3199,14 +3062,16 @@ namespace NinjaTrader.NinjaScript.AddOns
                     desiredRemaining = positionQuantity - tp1Remaining;
                     if (desiredRemaining <= 0)
                         desiredRemaining = 1;   // 极端：持仓已小于 TP1 剩余手数，主 TP 至少留 1 手
-
-                    // v13.12：退出腿刚成交时，Filled 事件可能先于 Account.Positions 更新（同毫秒）。
-                    // 若此刻快照仍是成交前的 6 手、TP1 剩余已归零，公式会算出 6 把主 TP 从 3 改回 6。
-                    // 所以静默窗内只禁止「调大主 TP」，调小照常；等快照落地后自然相等、不改单。
-                    int currentRemaining = order.Quantity - order.Filled;
-                    if (exitFillSettling && desiredRemaining > currentRemaining)
-                        continue;
                 }
+
+                // v13.12 / v13.14：退出腿刚成交时，Filled/PartFilled 事件可能先于 Account.Positions 更新。
+                // 此刻「旧持仓 − TP1 剩余」或「已成交 + 旧持仓」都会把数量算大：
+                //   主 TP：旧快照 6、TP1 剩余 0 → 算出 6（把 3 改回 6）；
+                //   止损：SL PartFilled 2 手、旧快照 6 → 2+6=8（把 6 改成 8）。
+                // 所以静默窗内两条腿都只禁止「调大」，调小照常；等快照落地后自然相等、不改单。
+                int currentRemaining = order.Quantity - order.Filled;
+                if (exitFillSettling && desiredRemaining > currentRemaining)
+                    continue;
 
                 int desiredTotalQuantity = order.Filled + desiredRemaining;
                 if (desiredTotalQuantity <= 0 || desiredTotalQuantity > 1000)
@@ -4288,6 +4153,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             autoBePendingUtc = DateTime.MinValue;
             autoBeDoneForCycle = false;
             pendingEntryQuantity = 0;
+            pendingTp1Price = 0;
             pendingEntryOrder = null;
             pendingEntryOrderUtc = DateTime.MinValue;
             expectedStopPrice = 0;
@@ -4304,6 +4170,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             otherStopHandledLogged = false;
             otherTargetHandledLogged = false;
             lastExitFillUtc = DateTime.MinValue;
+            lastQuantityRecheckUtc = DateTime.MinValue;
             missingStopLoggedForCycle = false;
             missingTargetLoggedForCycle = false;
             pendingBracketWaitStartedUtc = DateTime.MinValue;
@@ -4380,6 +4247,9 @@ namespace NinjaTrader.NinjaScript.AddOns
         {
             if (account == null || instrument == null || side == MarketPosition.Flat || quantity <= 0)
                 return;
+
+            // v13.14：持仓期间保持看门狗运行（数量同步兜底核对，见 OnWatchdogTick）。
+            watchdog.Start();
 
             // 建仓数量以「下单数量」为准：市价单视为全部成交。
             // 分批成交时 Account.Positions 会先报较小的量（实测先报 2/3），若按它计算，
@@ -4699,11 +4569,30 @@ namespace NinjaTrader.NinjaScript.AddOns
                     ExecuteAutoBreakevenAfterTp1();
                 }
 
+                // v13.14：数量同步兜底核对。事件驱动的同步若被跳过（1.5 秒冷却 / 订单处于改单过渡态 /
+                // 限流），而此后没有新事件，错位会一直留着（00:44 事故：SL 停在 5 手直到触发反手）。
+                // 持仓期间每秒核对一次：把当前持仓交给同步函数，期望 ≠ 实际时按既有规则重试
+                // （静默窗、冷却、限流、订单状态门槛全部照旧生效；一致时无任何动作）。
+                if (isManagingPosition && !flatAllBusy && configured && account != null && instrument != null &&
+                    (DateTime.UtcNow - lastQuantityRecheckUtc).TotalMilliseconds >= QuantityRecheckIntervalMs)
+                {
+                    lastQuantityRecheckUtc = DateTime.UtcNow;
+                    MarketPosition recheckSide;
+                    int recheckQuantity;
+                    double recheckAverage;
+                    ReadPosition(account, instrument, out recheckSide, out recheckQuantity, out recheckAverage);
+                    if (recheckSide != MarketPosition.Flat && recheckQuantity > 0 && recheckSide == managedSide)
+                    {
+                        SynchronizeOwnedBracketQuantity(recheckSide, recheckQuantity);
+                        SynchronizeTp1Quantity(recheckSide, recheckQuantity);
+                    }
+                }
+
                 if (pendingBracketCreation && !flatAllBusy)
                     TryCreatePendingBracket();
 
                 if (!flatAllBusy && flatObservedSince == DateTime.MinValue && !pendingBracketCreation &&
-                    autoBePendingUtc == DateTime.MinValue)
+                    autoBePendingUtc == DateTime.MinValue && !isManagingPosition)
                     watchdog.Stop();
             }
             catch (Exception ex)
