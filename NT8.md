@@ -4,7 +4,7 @@
 
 所有结论均以本仓库 `NinjaScript.cs` 的实际运行日志为依据，日志片段来自真实成交（MNQ，PAAPEX / Rithmic 通道）。
 
-> **版本对应**：本文对应代码基线 `14dcdde` + `v13.12`（TP1 第一止盈、TP1 成交后自动保本、Move to BE 按字面执行、按下单数量建仓、入场单可观测、面板窗口位置持久化与启动恢复、自动补腿全局关闭、Move to BE 刷新止盈期望价、面板预计盈亏/PnL/选择器并排、订单信息四列对齐、TP1 手数从主止盈分出（避开券商敞口上限）、**TP1 成交瞬间不再把主 TP 误加回（退出腿成交后 1 秒内只禁止调大主 TP）**）。行号为当前版本的近似值，改动后请用方法名检索。
+> **版本对应**：本文对应代码基线 `14dcdde` + `v13.13`（TP1 第一止盈、TP1 成交后自动保本、Move to BE 按字面执行、按下单数量建仓、入场单可观测、面板窗口位置持久化与启动恢复、自动补腿全局关闭、Move to BE 刷新止盈期望价、面板预计盈亏/PnL/选择器并排、订单信息四列对齐、TP1 手数从主止盈分出（避开券商敞口上限）、TP1 成交瞬间不再把主 TP 误加回、**TP1 部分成交同样进入防误调窗 + 调小数量不等重试间隔**）。行号为当前版本的近似值，改动后请用方法名检索。
 > 文中凡标注「已回退」的设计，指 2026-12-10 曾被实现、随后按用户要求整体回退的方案，仅作知识保留，**不在当前代码中**。
 
 ---
@@ -30,6 +30,7 @@
 | 已实现 | 订单信息四列对齐（SL/TP/TP1 名称、数量、价格、预计盈亏按列对齐） | v13.10 新增 |
 | 已实现 | TP1 手数从主止盈分出：主 TP = 下单量 − TP1 手数（6 手 → TP 3 + TP1 3） | v13.11 新增 |
 | 已实现 | TP1 成交瞬间不把主 TP 误加回（退出腿成交后 1 秒内只禁止「调大主 TP」） | v13.12 修复 |
+| 已实现 | 退出腿 `PartFilled` 也进入防误调窗；主 TP / 止损「调小」不等 1.5 秒重试间隔 | v13.13 修复 |
 | 已回退 | 成交封闸 `RegisterExitLegFill` / `exitInProgress` | 不在代码中 |
 | 已回退 | 价格护栏 `IsExitPriceSafe`（拒发"提交即成交"的腿） | 不在代码中 |
 | 已回退 | `CreateFreshOcoId()`（补腿强制新建 OCO ID） | 不在代码中 |
@@ -185,58 +186,59 @@ private string QuantitySyncKey(Order order)
 
 ---
 
-## 6. 代码位置速查（对应 v13.12）
+## 6. 代码位置速查（对应 v13.13）
 
 | 方法 | 近似行号 | 职责 |
 |---|---|---|
-| `Log` | 2444 | 面板日志 + Output 输出 |
-| `AllowOrderOperation` | 2485 | 全局限流（60 秒 20 次） |
-| `ProcessPositionSnapshot` | 2716 | 持仓快照总入口；周期切换、数量同步、补腿调度 |
-| `ProcessOrderUpdate` | 2856 | 订单事件入口；OCO 自愈登记、价格守护、价格捕获、TP1 自动保本排队、止损腿成交即撤 TP1、退出腿成交时间戳 |
-| `HandleEntryOrderUpdate` | 2949 | 入场单终态可见性（Filled/Rejected/Cancelled） |
-| `ClearPendingEntry` | 2968 | 建仓失败时清 pendingEntryQuantity / pendingEntryOrder |
-| `CaptureConfirmedManagedPrice` | 3014 | 记录经纪商确认后的工作价（记忆价） |
-| `RunPriceGuard` | 3057 | 价格守护：改单后工作价偏离已确认价则纠正一次 |
-| `SynchronizeOwnedBracketQuantity` | 3148 | 只改数量，显式携带当前确认价；建仓成交中暂停；**v13.11：主 TP 期望数量 = 持仓 − 活动 TP1 剩余手数，止损仍 = 持仓；v13.12：退出腿成交后 1 秒内只禁止调大主 TP** |
-| `GetActiveTp1RemainingQuantity` | 3125 | 活动/过渡中 TP1 的剩余手数（Quantity − Filled）；主 TP 同步与「止盈腿缺失」判定用它 |
-| `SynchronizeTp1Quantity` | 3250 | TP1 数量只向下收敛（不得超过持仓） |
-| `ArmAutoBreakevenAfterTp1` | 3303 | TP1 成交后排 600 ms 自动保本 |
-| `ExecuteAutoBreakevenAfterTp1` | 3314 | 调用 `MoveStopToBreakeven(false, …)` 并记录结果 |
-| `CancelTp1AfterPositionClosed` | 3337 | **v13.11 起只在止损腿 Filled（吃干净仓位）时撤 TP1**；TP 成交不再撤 TP1（剩余仓位由 TP1 平掉） |
-| `MoveStopToBreakeven` | 2226 / 2232 | 面板入口 / 带 `allowLoosen` 的实现 |
-| `QuantitySyncKey` | 3412 | 尝试计数键（`OrderId`） |
-| `EnsureManagedBracketCoverage` | 3460 | 保护腿覆盖检查；**v13.7 起补腿分支被常量关闭**，只做价格登记与缺失提示；**v13.11：TP1 剩余覆盖持仓时不算「止盈腿缺失」** |
-| `CancelAllOwnedBracketOrders` | 3688 | 只撤本实例订单（含 TP1） |
-| `HasActiveOurExitLegs` | 3717 | 是否仍有本实例活动订单 |
-| `IsOurOrder` | 3747 | 归属判定（订单名主键） |
-| `ResetManagedCycleState` | 4258 | 周期重置 |
-| `FinalizeManagedPositionFlat` | 4294 | 空仓确认后的收尾 |
-| `TryCreatePendingBracket` | 4306 | 待建 bracket 调度 |
-| `CreateInitialBracketOrders` | 4359 | 新持仓周期建立初始 SL/TP（+ TP1）—— **唯一**创建腿的地方；**v13.11：TP1 成功创建时主 TP 数量 = 下单量 − TP1 手数** |
-| `HandleFlatAllFilled` | 4562 | Flat All 成交后的全撤流程 |
+| `Log` | 2458 | 面板日志 + Output 输出 |
+| `AllowOrderOperation` | 2499 | 全局限流（60 秒 20 次） |
+| `ProcessPositionSnapshot` | 2730 | 持仓快照总入口；周期切换、数量同步、补腿调度 |
+| `ProcessOrderUpdate` | 2870 | 订单事件入口；OCO 自愈登记、价格守护、价格捕获、TP1 自动保本排队、止损腿成交即撤 TP1、退出腿成交时间戳（`Filled`/`PartFilled`） |
+| `HandleEntryOrderUpdate` | 2965 | 入场单终态可见性（Filled/Rejected/Cancelled） |
+| `ClearPendingEntry` | 2984 | 建仓失败时清 pendingEntryQuantity / pendingEntryOrder |
+| `CaptureConfirmedManagedPrice` | 3030 | 记录经纪商确认后的工作价（记忆价） |
+| `RunPriceGuard` | 3073 | 价格守护：改单后工作价偏离已确认价则纠正一次 |
+| `SynchronizeOwnedBracketQuantity` | 3164 | 只改数量，显式携带当前确认价；建仓成交中暂停；**v13.11：主 TP 期望数量 = 持仓 − 活动 TP1 剩余手数，止损仍 = 持仓；v13.12：退出腿（含 v13.13 PartFilled）成交后 1 秒内只禁止调大主 TP** |
+| `GetActiveTp1RemainingQuantity` | 3141 | 活动/过渡中 TP1 的剩余手数（Quantity − Filled）；主 TP 同步与「止盈腿缺失」判定用它 |
+| `SynchronizeTp1Quantity` | 3266 | TP1 数量只向下收敛（不得超过持仓） |
+| `ArmAutoBreakevenAfterTp1` | 3319 | TP1 成交后排 600 ms 自动保本 |
+| `ExecuteAutoBreakevenAfterTp1` | 3330 | 调用 `MoveStopToBreakeven(false, …)` 并记录结果 |
+| `CancelTp1AfterPositionClosed` | 3353 | **v13.11 起只在止损腿 Filled（吃干净仓位）时撤 TP1**；TP 成交不再撤 TP1（剩余仓位由 TP1 平掉） |
+| `MoveStopToBreakeven` | 2240 / 2246 | 面板入口 / 带 `allowLoosen` 的实现 |
+| `QuantitySyncKey` | 3428 | 尝试计数键（`OrderId`） |
+| `ShouldAttemptQuantitySync` | 3437 | 重试闸门；**v13.13：`desired < 当前挂单数量`（调小）不等 1.5 秒间隔** |
+| `EnsureManagedBracketCoverage` | 3480 | 保护腿覆盖检查；**v13.7 起补腿分支被常量关闭**，只做价格登记与缺失提示；**v13.11：TP1 剩余覆盖持仓时不算「止盈腿缺失」** |
+| `CancelAllOwnedBracketOrders` | 3708 | 只撤本实例订单（含 TP1） |
+| `HasActiveOurExitLegs` | 3737 | 是否仍有本实例活动订单 |
+| `IsOurOrder` | 3767 | 归属判定（订单名主键） |
+| `ResetManagedCycleState` | 4278 | 周期重置 |
+| `FinalizeManagedPositionFlat` | 4314 | 空仓确认后的收尾 |
+| `TryCreatePendingBracket` | 4326 | 待建 bracket 调度 |
+| `CreateInitialBracketOrders` | 4379 | 新持仓周期建立初始 SL/TP（+ TP1）—— **唯一**创建腿的地方；**v13.11：TP1 成功创建时主 TP 数量 = 下单量 − TP1 手数** |
+| `HandleFlatAllFilled` | 4582 | Flat All 成交后的全撤流程 |
 
 **自动补腿开关（v13.7）**
 
 | 项 | 值 / 位置 | 说明 |
 |---|---|---|
-| `AutoRepairMissingLegsEnabled` | `false`，1784 行 | 置 `true` 可恢复旧补腿行为（不推荐：见第 14 节） |
-| `ExitFillQuietMs` | 2000，1786 行 | 退出腿刚成交 / 刚提交建仓的两个 2 秒静默窗（避免误报「保护腿缺失」） |
-| `ExitFillQuantitySyncQuietMs` | 1000，1791 行 | **v13.12**：退出腿 Filled 后 1 秒内禁止「调大主 TP 手数」（防持仓快照滞后把主 TP 加回） |
-| `lastExitFillUtc` | 2913 赋值 | 任一退出腿 `Filled` 时记录 |
-| `lastBracketSubmitUtc` | 4502 赋值 | 建仓 bracket 提交时记录 |
+| `AutoRepairMissingLegsEnabled` | `false`，1798 行 | 置 `true` 可恢复旧补腿行为（不推荐：见第 14 节） |
+| `ExitFillQuietMs` | 2000，1800 行 | 退出腿刚成交 / 刚提交建仓的两个 2 秒静默窗（避免误报「保护腿缺失」） |
+| `ExitFillQuantitySyncQuietMs` | 1000，1805 行 | **v13.12**：退出腿 Filled 后 1 秒内禁止「调大主 TP 手数」（防持仓快照滞后把主 TP 加回） |
+| `lastExitFillUtc` | 2929 赋值（`Filled` 与 `PartFilled` 都写） | 任一退出腿 `Filled` 时记录 |
+| `lastBracketSubmitUtc` | 4522 赋值 | 建仓 bracket 提交时记录 |
 
 **面板窗口位置（v13.6）**
 
 | 方法 | 近似行号 | 职责 |
 |---|---|---|
-| `TryAutoOpenPanel` | 233 | 启动后按「上次开着」恢复窗口（Manager 未就绪最多重试 20 次） |
-| `OpenWindow` | 294 | 建窗并立即记录一次位置；取消待提交的「已关闭」 |
-| `ShouldReopen` | 312 | 读取 `WindowWasOpen` |
-| `ApplyPersistedPlacement` | 387 | 恢复位置/尺寸/最大化，并把标题栏夹回虚拟桌面 |
-| `PersistPlacement` | 426 | 用 `RestoreBounds` 落盘（500 ms 去抖，值未变不写） |
-| `CommitClosedState` | 512 | 延迟 1.5 秒写 `WindowWasOpen=false`；退出流程中跳过 |
-| `GetWindowPlacement` / `SaveWindowPlacement` | 4029 / 4042 | 服务层读写（与风险参数同文件、单一写入点） |
-| `LoadSettings` / `SaveSettings` | 4084 / 4173 | 解析与写入 `WindowLeft/Top/Width/Height/Maximized/WasOpen` |
+| `TryAutoOpenPanel` | 247 | 启动后按「上次开着」恢复窗口（Manager 未就绪最多重试 20 次） |
+| `OpenWindow` | 308 | 建窗并立即记录一次位置；取消待提交的「已关闭」 |
+| `ShouldReopen` | 326 | 读取 `WindowWasOpen` |
+| `ApplyPersistedPlacement` | 401 | 恢复位置/尺寸/最大化，并把标题栏夹回虚拟桌面 |
+| `PersistPlacement` | 440 | 用 `RestoreBounds` 落盘（500 ms 去抖，值未变不写） |
+| `CommitClosedState` | 526 | 延迟 1.5 秒写 `WindowWasOpen=false`；退出流程中跳过 |
+| `GetWindowPlacement` / `SaveWindowPlacement` | 4049 / 4062 | 服务层读写（与风险参数同文件、单一写入点） |
+| `LoadSettings` / `SaveSettings` | 4104 / 4193 | 解析与写入 `WindowLeft/Top/Width/Height/Maximized/WasOpen` |
 
 ---
 
@@ -590,13 +592,13 @@ ArmPriceGuard();     // 开启 4 秒价格守护窗口
 
 | 方法 | 近似行号 | 职责 |
 |---|---|---|
-| `RenderPositionText` | 1255 | 仓位行 Inlines：head + 彩色 PnL |
-| `RenderBracketText` | 1280 | 订单信息 Inlines：每腿文本 + 彩色预计盈亏 |
-| `GetSnapshot` | 2378 | 组装 `PositionHeadText/PositionPnlText/PositionPnlTone/BracketLegs` |
-| `OnMarketDataUpdate` | 2575 | Bid/Ask 变化时节流刷新 PnL |
-| `GetBracketSummary` / `GetBracketLegs` / `BuildBracketLeg` | 3826 / 3845 / 3878 | 腿列表与预计盈亏 |
-| `GetTickValue` / `TryComputeExitPnl` / `TryGetMarkPrice` / `FormatPnlMoney` | 3904 / 3916 / 3939 / 3947 | 每 tick 价值、盈亏计算、锚定价、金额格式化 |
-| `PnlLossBrush` / `PnlProfitBrush` | 567 行附近 | 亏损红 `#F25C5C` / 盈利绿 `#35C759` |
+| `RenderPositionText` | 1269 | 仓位行 Inlines：head + 彩色 PnL |
+| `RenderBracketText` | 1294 | 订单信息 Inlines：每腿文本 + 彩色预计盈亏 |
+| `GetSnapshot` | 2392 | 组装 `PositionHeadText/PositionPnlText/PositionPnlTone/BracketLegs` |
+| `OnMarketDataUpdate` | 2589 | Bid/Ask 变化时节流刷新 PnL |
+| `GetBracketSummary` / `GetBracketLegs` / `BuildBracketLeg` | 3846 / 3865 / 3898 | 腿列表与预计盈亏 |
+| `GetTickValue` / `TryComputeExitPnl` / `TryGetMarkPrice` / `FormatPnlMoney` | 3924 / 3936 / 3959 / 3967 | 每 tick 价值、盈亏计算、锚定价、金额格式化 |
+| `PnlLossBrush` / `PnlProfitBrush` | 581 行附近 | 亏损红 `#F25C5C` / 盈利绿 `#35C759` |
 
 未触碰任何订单逻辑：`CreateOrder/Submit/Cancel/Change` 调用点仍为 7/4/3/4。
 
@@ -719,4 +721,53 @@ TP1 成交后仓位应为 3，主 TP 应保持 3 手；实际主 TP 被 `Change`
 
 ---
 
-_最后更新：2026-12-31，对应 v13.12（修复 TP1 成交瞬间主 TP 被误加回 6 手）；新增第 18 节，第 6/17 节同步。_
+## 19. v13.13：TP1 部分成交误加大主 TP + SL 数量停在 5 导致反手
+
+### 现象（2026-12-31 00:44 实测：SellShort MNQ 6 手，TP1 3 手 @27868→手动改 27872，主 TP 3 手 @27863.5，SL 6 手 @27884.25）
+
+```
+00:44:33.827 [订单状态] …TP1 | PartFilled | Qty=3 Filled=1           ← TP1 成交 1 手
+00:44:33.828 [纯数量改单已提交] …TP | Qty 3->4 | Filled=0            ← ① 错：主 TP 被加大
+00:44:33.832 [纯数量改单已提交] …SL | Qty 6->5                       ← 当时仓位 5，对
+00:44:33.850 [订单状态] …TP1 | Filled | Qty=3 Filled=3               ← 剩余 2 手成交，仓位应=3
+00:44:34.186..34.198  TP Qty=4 Working / SL Qty=5 Working            ← ② 应改回 TP 3 / SL 3，未发生
+00:44:34.594 [Move to BE] 目标价=27875.5（只改价，SL 数量仍 5）
+00:44:42.900 [订单状态] …SL | Filled | Qty=5 Filled=5               ← ③ 5 手止损平掉 3 手持仓 → 反手 Long 2
+00:44:42.903 [方向反转] 账户方向 Short -> Long；建了新的 Long 2 bracket
+```
+
+### 根因（两处叠加）
+
+1. **`lastExitFillUtc` 只认 `Filled`，不认 `PartFilled`** → v13.12 的「退出腿成交后 1 秒内禁止调大主 TP」没生效。
+   .827 TP1 `PartFilled`(Filled=1) 时 `ReadPosition` 仍是旧仓位 6（快照滞后），TP1 剩余已变 2 →
+   `主 TP 期望 = 6 − 2 = 4` → 提交 `TP Qty 3->4`。
+2. **`ShouldAttemptQuantitySync` 的 1.5 秒重试间隔把「调小」也拦掉了**。
+   .851 TP1 剩余成交后仓位 5→3，本应 `SL 5→3`、`TP 4→3`；但最近一次改单是 .832（SL 6→5），
+   .186–.953 的几次同步距它仅 0.37~1.12 秒，全部被 `QuantitySyncRetryDelayMs = 1500` 静默跳过（不写日志）。
+   此后到 42.900 无订单/仓位事件再触发同步 → SL 停在 5 手、TP 停在 4 手。
+   止损触发时 5 手 > 3 手持仓 → 反手 Long 2，`StartNewCycleAfterReversal` 当作新周期建了 Long 2 bracket。
+
+### 修复（v13.13）
+
+| 位置 | 改动 |
+|---|---|
+| `ProcessOrderUpdate` | 退出腿 `PartFilled` 也写 `lastExitFillUtc`（1 秒数量静默窗 + 2 秒缺失提示静默窗生效）。自动保本仍只在 `Filled` 触发（TP1 必须完全成交才做 BE） |
+| `ShouldAttemptQuantitySync` | 新增 `isShrink = desiredQuantity < order.Quantity`：调小时**不等 1.5 秒重试间隔**直接提交；调大仍受间隔与每目标 3 次尝试上限限制 |
+
+### 按修复后的代码重放
+
+- .827 TP1 PartFilled → 写 `lastExitFillUtc`，静默窗生效 → 主 TP 期望 4 > 当前 3 → 跳过（不再 3→4）。
+- .832 状态 Short 5 → TP 期望 5−2=3=当前；SL 期望 5 → 提交 6→5。
+- .850 TP1 Filled（仓位→3）→ 静默窗继续生效，即使读到旧仓位 6 也会被挡。
+- 34.198 SL Working 时同步算出 SL 期望 3 < 5 → 调小不等间隔 → 立即提交 `SL 5→3`；主 TP 期望 3 = 当前 3 不改。
+- 34.594 自动 BE 只改价；SL 触发时 Qty=3 → 正好平掉 3 手，不反手。
+
+### 残余边界
+
+- 调小绕过 1.5 秒间隔，但仍有 `AllowOrderOperation`（60 秒 20 次）与每目标 3 次尝试上限兜底。
+- TP1 部分成交后剩余被**撤**（非成交）时，主 TP 需调大，1 秒静默窗内会被推迟；等下一次事件或窗口结束后再补（只影响上行止盈覆盖，SL 不受影响）。
+- 止损/止盈 `PartFilled` 也会写 `lastExitFillUtc`；缺失提示的 2 秒静默窗随之顺延，符合原设计。
+
+---
+
+_最后更新：2026-12-31，对应 v13.13（PartFilled 纳入防误调窗；调小数量不等重试间隔）；新增第 19 节，第 6 节同步。_

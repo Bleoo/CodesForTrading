@@ -17,7 +17,7 @@ using NinjaTrader.Gui.Tools;
 using NinjaTrader.NinjaScript;
 #endregion
 
-// Position Manager AddOn  ---  v13.12
+// Position Manager AddOn  ---  v13.13
 //
 // 设计原则（与 PositionSyncAndBE 一致，并把"保护"做到底）：
 //   A. 只有"从确认空仓 -> 新开仓"才计算一次初始 SL/TP。同一个持仓周期内，
@@ -157,6 +157,20 @@ using NinjaTrader.NinjaScript;
 //      止损同步不受影响）。等持仓快照落地后公式回到 3 = 3，不产生任何改单。
 //   3. 其余逻辑不变：建仓拆分、TP1 被拒/被撤后主 TP 自动补回全量、TP 成交不撤 TP1 等。
 //
+// v13.13 相对 v13.12 的改动（修 TP1 部分成交误加大主 TP + SL 数量停在 5 导致反手）：
+//   1. 缺陷（2026-12-31 00:44 实测，SellShort 6 手、TP1 3 手、主 TP 3 手、SL 6 手）：
+//      ① TP1 PartFilled(Filled=1) 时 lastExitFillUtc 未更新（只认 Filled）→ v13.12 静默护栏不生效；
+//         此刻 ReadPosition 还是旧仓位 6、TP1 剩余已变 2 → 主 TP 期望 = 6 − 2 = 4 → TP Qty 3->4。
+//      ② TP1 剩余成交（仓位 5→3）后，SL 需 5→3、TP 需 4→3，但两次修正请求都落在
+//         QuantitySyncRetryDelayMs（1500ms，距 33.832 那次改单仅 0.37~1.12 秒）内被跳过，
+//         之后到 42.900 都没有新事件再触发同步 → SL 停在 5 手、TP 停在 4 手。
+//      ③ SL(5 手) 触发只平掉 3 手持仓 → 反手 Long 2，程序按「方向反转」建了新的 Long 2 bracket。
+//   2. 修复 a：退出腿 PartFilled 也写入 lastExitFillUtc（缺失提示 2 秒静默窗 + 数量防误调 1 秒窗都生效）。
+//      自动保本仍只在 Filled 触发（TP1 必须完全成交才做 BE）。
+//   3. 修复 b：ShouldAttemptQuantitySync 中「往下调」（desired < 当前挂单数量）不等 1.5 秒重试间隔，
+//      立即提交 —— 调小是降低风险的收缩；调大仍受延迟与次数限制。
+//   4. 其余逻辑不变。版本号 v13.12 → v13.13；NT8.md 新增第 19 节。
+//
 // v13 相对上一版的改动：
 //   1. 删除面板上的 AUTO ORDER SAFETY（开关 + Resume 按钮）。手数同步恒定开启。
 //   2. 新增 bracketIssuedForCurrentPosition 闸门：一个持仓周期只允许创建一次初始
@@ -168,7 +182,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 {
     public class PositionManagerAddOn : AddOnBase
     {
-        public const string BuildTag = "v13.12";
+        public const string BuildTag = "v13.13";
 
         public static PositionManagerService Manager { get; private set; }
 
@@ -2907,8 +2921,10 @@ namespace NinjaTrader.NinjaScript.AddOns
 
             CaptureConfirmedManagedPrice(order);
 
-            // 退出腿进入 Filled：记录时间戳（静默窗口内不把"腿已终态"误报成"腿缺失"）。
-            if (order.OrderState == OrderState.Filled &&
+            // 退出腿进入 Filled / PartFilled：记录时间戳（静默窗口内不把"腿已终态"误报成"腿缺失"）。
+            // v13.13：PartFilled 也要记 —— 部分成交同样意味着成交事件可能早于持仓快照；
+            // 只记 Filled 时，TP1 部分成交那一拍会把主 TP 从 3 误算成 4（旧快照 6 − TP1 剩余 2）。
+            if ((order.OrderState == OrderState.Filled || order.OrderState == OrderState.PartFilled) &&
                 (order.Name == stopOrderName || order.Name == targetOrderName || order.Name == tp1OrderName))
                 lastExitFillUtc = DateTime.Now;
 
@@ -3445,7 +3461,11 @@ namespace NinjaTrader.NinjaScript.AddOns
                 return false;
             }
 
-            if (state.LastAttemptUtc != DateTime.MinValue &&
+            // v13.13：往下调（desiredQuantity < 当前挂单数量）是降低风险的收缩，不等 1.5 秒重试间隔、立即提交。
+            // 事故：TP1 部分成交后 SL 6→5 刚提交，TP1 剩余成交（仓位 5→3）后 SL 需 5→3，
+            // 被 1.5 秒间隔挡在 34.198 / 34.953 两次同步之外，此后无新事件 → SL 停在 5 手 → 触发后反手 Long 2。
+            bool isShrink = desiredQuantity < order.Quantity;
+            if (!isShrink && state.LastAttemptUtc != DateTime.MinValue &&
                 (DateTime.UtcNow - state.LastAttemptUtc).TotalMilliseconds < QuantitySyncRetryDelayMs)
                 return false;
 
